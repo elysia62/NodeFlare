@@ -2,13 +2,15 @@ pub mod agent;
 pub mod dashboard;
 pub(crate) mod ingest;
 
-use tokio::sync::mpsc;
+use std::sync::Arc;
+use tokio::sync::{Mutex, mpsc};
 
 #[derive(Clone)]
 pub struct AgentConnection {
     pub connection_id: String,
     pub remote_control: bool,
     pub sender: mpsc::Sender<AgentCommand>,
+    pub ingest: Arc<Mutex<ingest::AgentIngest>>,
 }
 
 #[derive(Debug)]

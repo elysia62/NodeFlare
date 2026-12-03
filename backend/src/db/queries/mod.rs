@@ -203,8 +203,10 @@ mod tests {
             reset_timezone: "UTC".to_string(),
             report_interval: 60,
             collect_interval: 5,
-            rx_correction: 0,
-            tx_correction: 0,
+            rx_correction: None,
+            tx_correction: None,
+            net_rx_total: None,
+            net_tx_total: None,
             agent_mirror: String::new(),
             agent_remote_control: false,
             offline_notify_disabled: false,
@@ -218,6 +220,154 @@ mod tests {
         let (_, token) = create_server(&db, &server_input(0)).await.unwrap();
         let identity = agent_identity(&db, &token).await.unwrap().unwrap();
         (db, identity)
+    }
+
+    async fn assert_traffic_calibration(db: &Database) {
+        db.migrate().await.unwrap();
+        let mut input = server_input(0);
+        input.net_rx_total = Some(500);
+        input.net_tx_total = Some(700);
+        let (id, token) = create_server(db, &input).await.unwrap();
+        let initial = list_servers(db, true).await.unwrap().remove(0);
+        assert_eq!(
+            (initial.net_rx_total, initial.net_tx_total),
+            (Some(500), Some(700))
+        );
+        assert_eq!(initial.timestamp, None);
+        let identity = agent_identity(db, &token).await.unwrap().unwrap();
+        let at = now();
+        let sample = |offset, raw| AgentReport {
+            timestamp: at + offset,
+            net_rx_total: raw,
+            net_tx_total: raw * 2,
+            ..Default::default()
+        };
+        let mut session = crate::websocket::ingest::AgentIngest {
+            identity,
+            remote_ip: String::new(),
+            buffer: crate::websocket::ingest::AgentBuffer::new(db, &id)
+                .await
+                .unwrap(),
+        };
+        session
+            .buffer
+            .receive(db, &session.identity, "", vec![sample(0, 100)], true)
+            .await
+            .unwrap();
+        session
+            .buffer
+            .receive(db, &session.identity, "", vec![sample(1, 120)], false)
+            .await
+            .unwrap();
+        session.flush(db).await.unwrap();
+        input.net_tx_total = None;
+        // Saving sets the value immediately, preserves the other direction and
+        // last-seen, and repeating the same edit never adds another correction.
+        for total in [1000, 1000, 50, 0] {
+            input.net_rx_total = Some(total);
+            assert!(update_server(db, &id, &input).await.unwrap());
+            let server = list_servers(db, true).await.unwrap().remove(0);
+            assert_eq!(
+                (server.net_rx_total, server.net_tx_total),
+                (Some(total), Some(740))
+            );
+            assert_eq!(server.timestamp, Some(at + 1));
+        }
+        let identity = agent_identity(db, &token).await.unwrap().unwrap();
+        let mut reconnected = crate::websocket::ingest::AgentBuffer::new(db, &id)
+            .await
+            .unwrap();
+        let result = reconnected
+            .receive(
+                db,
+                &identity,
+                "",
+                vec![sample(0, 100), sample(1, 120), sample(2, 125)],
+                true,
+            )
+            .await
+            .unwrap();
+        assert_eq!(result.samples.len(), 1);
+        let latest = result.latest.unwrap();
+        assert_eq!((latest.net_rx_total, latest.net_tx_total), (5, 750));
+        // An untouched/stale form changes metadata without resetting traffic.
+        input.net_rx_total = None;
+        input.name = "Renamed".into();
+        update_server(db, &id, &input).await.unwrap();
+        assert_eq!(
+            list_servers(db, true).await.unwrap()[0].net_rx_total,
+            Some(5)
+        );
+
+        // A new reset rule and an explicit current value take effect together.
+        input.reset_timezone = "Asia/Shanghai".into();
+        input.net_rx_total = Some(300);
+        update_server(db, &id, &input).await.unwrap();
+        let identity = agent_identity(db, &token).await.unwrap().unwrap();
+        let result = save_agent_batch(db, &identity, "after-rule-edit", &[sample(3, 135)], "")
+            .await
+            .unwrap();
+        assert_eq!(
+            (
+                result.reports[0].net_rx_total,
+                result.reports[0].net_tx_total
+            ),
+            (310, 20)
+        );
+
+        // Published correction input still updates the snapshot immediately.
+        input.net_rx_total = None;
+        input.rx_correction = Some(100);
+        update_server(db, &id, &input).await.unwrap();
+        assert_eq!(
+            list_servers(db, true).await.unwrap()[0].net_rx_total,
+            Some(110)
+        );
+        assert!(!update_server(db, "missing", &input).await.unwrap());
+        if !db.is_postgres() {
+            sqlx::query("CREATE TRIGGER reject_snapshot BEFORE UPDATE ON server_latest_state BEGIN SELECT RAISE(ABORT, 'snapshot failed'); END")
+                .execute(db.pool()).await.unwrap();
+            input.rx_correction = Some(999);
+            assert!(update_server(db, &id, &input).await.is_err());
+            let server = list_servers(db, true).await.unwrap().remove(0);
+            assert_eq!(
+                (server.rx_correction, server.net_rx_total),
+                (100, Some(110))
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn traffic_calibration_is_immediate_idempotent_and_survives_replay() {
+        let db = crate::db::connect("sqlite::memory:").await.unwrap();
+        assert_traffic_calibration(&db).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires NODEFLARE_TEST_POSTGRES_URL with CREATE DATABASE permission"]
+    async fn postgres_traffic_calibration_is_immediate_and_survives_replay() {
+        let url = std::env::var("NODEFLARE_TEST_POSTGRES_URL").unwrap();
+        let control = crate::db::connect(&url).await.unwrap();
+        let name = format!("nodeflare_traffic_{}", uuid::Uuid::new_v4().simple());
+        sqlx::query(AssertSqlSafe(format!("CREATE DATABASE {name}")))
+            .execute(control.pool())
+            .await
+            .unwrap();
+        let mut url = reqwest::Url::parse(&url).unwrap();
+        url.set_path(&name);
+        let db = crate::db::connect(url.as_str()).await.unwrap();
+        let test_db = db.clone();
+        let result = tokio::spawn(async move {
+            assert_traffic_calibration(&test_db).await;
+        })
+        .await;
+        db.pool().close().await;
+        sqlx::query(AssertSqlSafe(format!("DROP DATABASE {name}")))
+            .execute(control.pool())
+            .await
+            .unwrap();
+        control.pool().close().await;
+        result.unwrap();
     }
 
     #[tokio::test]

@@ -3,7 +3,7 @@
   "version": "1.0.0",
   "private": true,
   "repository": "https://github.com/elysia62/NodeFlare",
-  "packageManager": "bun@1.4.4",
+  "packageManager": "bun@1.4.5",
   "workspaces": [
     "frontend"
   ],
@@ -25,15 +25,15 @@
     "test:visual:update": "playwright test visual --update-snapshots"
   },
   "devDependencies": {
-    "@playwright/test": "^1.64.1",
-    "@types/node": "^26.6.6",
-    "eslint": "^10.14.0",
+    "@playwright/test": "^1.65.2",
+    "@types/node": "^26.6.11",
+    "eslint": "^10.16.0",
     "eslint-plugin-react-hooks": "^7.1.1",
-    "playwright": "^1.64.1",
-    "typescript-eslint": "^8.72.2",
-    "ws": "^8.22.1"
+    "playwright": "^1.65.2",
+    "typescript-eslint": "^8.74.0",
+    "ws": "^8.23.1"
   },
   "overrides": {
-    "minimatch": "^11.0.5"
+    "minimatch": "^11.0.10"
   }
 }

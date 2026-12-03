@@ -42,8 +42,12 @@ pub struct ServerInput {
     pub reset_timezone: String,
     pub report_interval: i64,
     pub collect_interval: i64,
-    pub rx_correction: i64,
-    pub tx_correction: i64,
+    // API clients can set corrections; the editor submits absolute totals.
+    // Omitted fields preserve the saved calibration.
+    pub rx_correction: Option<i64>,
+    pub tx_correction: Option<i64>,
+    pub net_rx_total: Option<i64>,
+    pub net_tx_total: Option<i64>,
     pub agent_mirror: String,
     // Installation preference only; the live Agent's local flag remains authoritative.
     pub agent_remote_control: bool,

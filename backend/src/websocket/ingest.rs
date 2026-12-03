@@ -7,6 +7,18 @@ use anyhow::{Result, ensure};
 use nodeflare_telemetry::{MAX_BATCH_BYTES, MAX_SAMPLES};
 use std::collections::HashSet;
 
+pub struct AgentIngest {
+    pub identity: AgentIdentity,
+    pub remote_ip: String,
+    pub buffer: AgentBuffer,
+}
+
+impl AgentIngest {
+    pub async fn flush(&mut self, db: &Database) -> Result<PersistResult> {
+        self.buffer.flush(db, &self.identity, &self.remote_ip).await
+    }
+}
+
 pub struct AgentBuffer {
     pending: Vec<AgentReport>,
     pending_bytes: usize,

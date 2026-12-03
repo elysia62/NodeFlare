@@ -261,11 +261,24 @@ pub(crate) fn apply_traffic(
         identity.reset_day,
         identity.reset_timezone,
     );
+    let same_reset_rule = state.reset_day == identity.reset_day
+        && state.reset_timezone == identity.reset_timezone.name();
+    // An offline edit can already place the calibration in the current cycle.
+    // Backfilled samples from the previous cycle still advance raw counters,
+    // but must not rewind that cycle or expire its new calibration.
+    if state.timestamp != 0 && same_reset_rule && cycle_key < state.cycle_key {
+        state.timestamp = report.timestamp;
+        state.raw_rx = report.net_rx_total.max(0);
+        state.raw_tx = report.net_tx_total.max(0);
+        apply_corrections(report, state, identity);
+        return false;
+    }
+    let awaiting_baseline = state.timestamp != 0
+        && same_reset_rule
+        && traffic_cycle_key(state.timestamp, identity.reset_day, identity.reset_timezone)
+            < state.cycle_key;
     // 换账期或换了重置规则都要重新开始计数。
-    let rolled_over = state.timestamp != 0
-        && (state.cycle_key != cycle_key
-            || state.reset_day != identity.reset_day
-            || state.reset_timezone != identity.reset_timezone.name());
+    let rolled_over = state.timestamp != 0 && (state.cycle_key != cycle_key || !same_reset_rule);
     if state.timestamp == 0 {
         // The first counters include traffic from before enrollment, possibly
         // from earlier billing cycles. Establish a baseline without charging it
@@ -276,7 +289,7 @@ pub(crate) fn apply_traffic(
         state.used_rx = 0;
         state.used_tx = 0;
         state.corrections_expired = true;
-    } else {
+    } else if !awaiting_baseline {
         let rx_delta = if report.net_rx_total >= state.raw_rx {
             report.net_rx_total - state.raw_rx
         } else {
@@ -673,6 +686,44 @@ mod traffic_tests {
                 traffic_cycle_key(boundary - 1, 31, chrono_tz::Asia::Shanghai) + 1,
                 traffic_cycle_key(boundary, 31, chrono_tz::Asia::Shanghai)
             );
+        }
+    }
+
+    #[test]
+    fn previous_cycle_replay_cannot_erase_an_offline_calibration() {
+        let boundary = timestamp("2026-12-01T00:00:00Z");
+        let identity = AgentIdentity {
+            server_id: "node".into(),
+            hidden: false,
+            report_interval: 60,
+            reset_day: 1,
+            reset_timezone: chrono_tz::UTC,
+            rx_correction: 500,
+            tx_correction: 700,
+        };
+        let mut state = TrafficState {
+            cycle_key: traffic_cycle_key(boundary, 1, chrono_tz::UTC),
+            reset_day: 1,
+            reset_timezone: "UTC".into(),
+            timestamp: boundary - 3,
+            raw_rx: 100,
+            raw_tx: 200,
+            ..Default::default()
+        };
+        for (ts, raw, rx, tx) in [
+            (boundary - 2, 110, 500, 700),
+            (boundary - 1, 120, 500, 700),
+            (boundary, 130, 500, 700),
+            (boundary + 1, 140, 510, 720),
+        ] {
+            let mut report = AgentReport {
+                timestamp: ts,
+                net_rx_total: raw,
+                net_tx_total: raw * 2,
+                ..Default::default()
+            };
+            assert!(!apply_traffic(&mut report, &mut state, &identity));
+            assert_eq!((report.net_rx_total, report.net_tx_total), (rx, tx));
         }
     }
 

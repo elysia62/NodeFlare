@@ -42,6 +42,8 @@ iframe URL 中的 `__nodeflare_theme` 是宿主选择主题的内部参数，分
 
 宿主自行携带访问凭证，不把 Cookie 或请求头暴露给主题。主题传入的请求头、凭证选项和非 GET 方法不会获得管理权限。每个 iframe 最多 8 个并发请求、4 条 WebSocket；数据请求超时 15 秒、响应上限 8 MiB。`XMLHttpRequest` 不受支持。持久偏好请使用 `theme.json` 与 `config.theme_options`。
 
+`/api/ws` 的 gzip JSON 数据消息包含实时采样 `batchUpdate`，以及节点设置保存后的 `{"type":"serverUpdated","serverId":"…"}`。收到 `serverUpdated` 时重新请求 `/api/bootstrap`，让手动流量校准立即显示。用新快照替换旧快照，丢弃时间戳不晚于快照的待播放采样；不要把校准当成新增采样或修改节点最后在线时间。
+
 ## 隔离范围
 
 沙箱隔离管理权限，但不保证主题无法向外发送数据。为兼容站点 Logo 和背景，CSP 允许 HTTPS 图片及 CSS 背景图片；恶意主题可能把其已读到的看板数据放进图片 URL。这也包括私有看板登录后允许该访问者查看的数据。只安装可信主题；私有看板的登录验证不会使第三方主题自动可信。

@@ -151,40 +151,48 @@ async fn run(
     // so each connection keeps the last set seen and re-applies it to every
     // sample. The Agent replays them after a reconnect too.
     let mut info = None;
-    let previous = state.agents.write().await.insert(
-        identity.server_id.clone(),
-        AgentConnection {
-            connection_id: connection_id.clone(),
-            remote_control,
-            sender: outbound_tx.clone(),
-        },
-    );
-    if let Some(previous) = previous {
-        let _ = previous.sender.try_send(AgentCommand::Close);
+    // Registration, admin calibration and ingestion share this lock order.
+    // Load the watermark and identity before making the connection visible.
+    let mut agents = state.agents.write().await;
+    if let Some(previous) = agents.get(&identity.server_id).cloned()
+        && let Err(error) = previous.ingest.lock().await.flush(&state.db).await
+    {
+        drop(agents);
+        let _ = websocket_tx.send(Message::Close(None)).await;
+        tracing::warn!(%error, server_id = %identity.server_id, "failed to persist replaced Agent tail");
+        return;
     }
-
-    // Recheck the token after registration in case the node changed meanwhile.
     let initialized = super::ingest::AgentBuffer::new(&state.db, &identity.server_id).await;
     let current_identity = crate::db::queries::agent_identity(&state.db, &token)
         .await
         .ok()
         .flatten()
         .filter(|current| current.server_id == identity.server_id);
-    if current_identity.is_none() || initialized.is_err() {
-        let mut agents = state.agents.write().await;
-        if agents
-            .get(&identity.server_id)
-            .is_some_and(|connection| connection.connection_id == connection_id)
-        {
-            agents.remove(&identity.server_id);
-        }
+    let (Some(identity), Ok(buffer)) = (current_identity, initialized) else {
         drop(agents);
         let _ = websocket_tx.send(Message::Close(None)).await;
-        tracing::warn!(server_id = %identity.server_id, "rejected stale Agent connection");
+        tracing::warn!("rejected stale Agent connection");
         return;
+    };
+    let ingest = Arc::new(tokio::sync::Mutex::new(super::ingest::AgentIngest {
+        identity: identity.clone(),
+        remote_ip: remote_ip.clone(),
+        buffer,
+    }));
+    let previous = agents.insert(
+        identity.server_id.clone(),
+        AgentConnection {
+            connection_id: connection_id.clone(),
+            remote_control,
+            sender: outbound_tx.clone(),
+            ingest: Arc::clone(&ingest),
+        },
+    );
+    drop(agents);
+    if let Some(previous) = previous {
+        let _ = previous.sender.try_send(AgentCommand::Close);
     }
-    let mut buffer = initialized.expect("Agent buffer was initialized");
-    let identity = current_identity.expect("Agent identity was revalidated");
+
     tracing::info!(server_id = %identity.server_id, remote_ip, "Agent connected");
 
     if let Some(config) = crate::db::queries::agent_config(&state.db, &identity.server_id)
@@ -245,7 +253,10 @@ async fn run(
                     let update: telemetry::Update = telemetry::decode(&bytes)?;
                     let persist = update.persist;
                     let reports = update.into_reports(&mut info)?;
-                    let result = buffer
+                    let result = ingest
+                        .lock()
+                        .await
+                        .buffer
                         .receive(&state.db, &identity, &remote_ip, reports, persist)
                         .await?;
                     send_rejections(&outbound_tx, &result.rejected);
@@ -319,6 +330,13 @@ async fn run(
             .get(&identity.server_id)
             .is_some_and(|connection| connection.connection_id == connection_id)
         {
+            // Preserve the last live samples for offline calibration and
+            // reconnects, even when the normal persistence interval is longer.
+            if let Ok(_activity) = state.database_activity.write()
+                && let Err(error) = ingest.lock().await.flush(&state.db).await
+            {
+                tracing::warn!(%error, server_id = %identity.server_id, "failed to persist disconnected Agent tail");
+            }
             agents.remove(&identity.server_id);
         }
     }
@@ -597,13 +615,30 @@ mod tests {
         "ip_v6",
     ];
 
-    #[test]
-    fn remote_dispatch_reports_backpressure_and_disconnects() {
+    #[tokio::test]
+    async fn remote_dispatch_reports_backpressure_and_disconnects() {
         let (sender, mut receiver) = mpsc::channel(1);
+        let db = crate::db::connect("sqlite::memory:").await.unwrap();
+        db.migrate().await.unwrap();
         let mut connection = AgentConnection {
             connection_id: "test".to_string(),
             remote_control: true,
             sender,
+            ingest: Arc::new(tokio::sync::Mutex::new(super::super::ingest::AgentIngest {
+                identity: AgentIdentity {
+                    server_id: "test-server".into(),
+                    hidden: false,
+                    report_interval: 60,
+                    reset_day: 1,
+                    reset_timezone: chrono_tz::UTC,
+                    rx_correction: 0,
+                    tx_correction: 0,
+                },
+                remote_ip: String::new(),
+                buffer: super::super::ingest::AgentBuffer::new(&db, "test-server")
+                    .await
+                    .unwrap(),
+            })),
         };
         let task = RemoteTaskInfo {
             id: uuid::Uuid::new_v4().to_string(),

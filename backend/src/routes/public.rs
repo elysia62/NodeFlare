@@ -98,13 +98,14 @@ pub async fn bootstrap(
             exchange_rates: None,
         }));
     }
-    let live = state.live_reports.read().await.clone();
+    let live = state.live_reports.read().await;
     let servers = crate::db::queries::list_servers_with_live(&state.db, false, &live)
         .await
         .map_err(ApiResponse::internal)?
         .into_iter()
         .map(public_server)
         .collect();
+    drop(live);
     let exchange_rates = crate::exchange::current(&state.db)
         .await
         .map_err(ApiResponse::internal)?;

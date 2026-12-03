@@ -177,8 +177,14 @@ pub async fn list_servers_with_live(
                 disk_total: integer(|r| r.disk_total),
                 net_in: value(|r| r.net_in),
                 net_out: value(|r| r.net_out),
-                net_rx_total: integer(|r| r.net_rx_total),
-                net_tx_total: integer(|r| r.net_tx_total),
+                net_rx_total: Some(
+                    integer(|r| r.net_rx_total)
+                        .unwrap_or(row.try_get::<i64, _>("rx_correction")?.max(0)),
+                ),
+                net_tx_total: Some(
+                    integer(|r| r.net_tx_total)
+                        .unwrap_or(row.try_get::<i64, _>("tx_correction")?.max(0)),
+                ),
                 uptime: integer(|r| r.uptime),
                 processes: integer(|r| r.processes),
                 tcp_connections: integer(|r| r.tcp_connections),
@@ -256,8 +262,8 @@ pub async fn create_server(db: &Database, input: &ServerInput) -> Result<(String
     .bind(input.reset_timezone.trim())
     .bind(input.report_interval)
     .bind(input.collect_interval)
-    .bind(input.rx_correction)
-    .bind(input.tx_correction)
+    .bind(input.net_rx_total.or(input.rx_correction).unwrap_or(0))
+    .bind(input.net_tx_total.or(input.tx_correction).unwrap_or(0))
     .bind(input.agent_mirror.trim().trim_end_matches('/'))
     .bind(i64::from(input.agent_remote_control))
     .bind(i64::from(input.offline_notify_disabled))
@@ -281,7 +287,57 @@ pub async fn create_server(db: &Database, input: &ServerInput) -> Result<(String
 
 pub async fn update_server(db: &Database, id: &str, input: &ServerInput) -> Result<bool> {
     let timestamp = now();
-    let result = sqlx::query(db.sql(
+    let mut transaction = if db.is_postgres() {
+        db.pool().begin().await?
+    } else {
+        db.pool().begin_with("BEGIN IMMEDIATE").await?
+    };
+    let previous = sqlx::query(db.sql(if db.is_postgres() {
+        "SELECT rx_correction, tx_correction FROM servers WHERE id=? FOR UPDATE"
+    } else {
+        "SELECT rx_correction, tx_correction FROM servers WHERE id=?"
+    }))
+    .bind(id)
+    .fetch_optional(&mut *transaction)
+    .await?;
+    let Some(previous) = previous else {
+        transaction.rollback().await?;
+        return Ok(false);
+    };
+    let mut traffic = super::ingest::load_traffic_state(db, &mut transaction, id).await?;
+    let timezone = input.reset_timezone.trim().parse::<chrono_tz::Tz>()?;
+    let cycle_key = super::ingest::traffic_cycle_key(timestamp, input.reset_day, timezone);
+    let reset = traffic.timestamp != 0
+        && (traffic.cycle_key != cycle_key
+            || traffic.reset_day != input.reset_day
+            || traffic.reset_timezone != timezone.name());
+    if reset {
+        traffic.cycle_key = cycle_key;
+        traffic.reset_day = input.reset_day;
+        traffic.reset_timezone = timezone.name().to_string();
+        traffic.used_rx = 0;
+        traffic.used_tx = 0;
+        super::ingest::save_traffic_state(db, &mut transaction, id, &traffic).await?;
+    }
+    let rx_correction = input
+        .net_rx_total
+        .map(|total| total - traffic.used_rx)
+        .or(input.rx_correction)
+        .unwrap_or(if reset {
+            0
+        } else {
+            previous.try_get("rx_correction")?
+        });
+    let tx_correction = input
+        .net_tx_total
+        .map(|total| total - traffic.used_tx)
+        .or(input.tx_correction)
+        .unwrap_or(if reset {
+            0
+        } else {
+            previous.try_get("tx_correction")?
+        });
+    sqlx::query(db.sql(
         "UPDATE servers SET name=?, region=?, group_name=?, tags=?, hidden=?, expires_at=?, \
          traffic_limit=?, traffic_limit_type=?, price=?, billing_cycle=?, currency=?, auto_renewal=?, \
          network_interface=?, reset_day=?, reset_timezone=?, report_interval=?, collect_interval=?, rx_correction=?, \
@@ -310,17 +366,34 @@ pub async fn update_server(db: &Database, id: &str, input: &ServerInput) -> Resu
     .bind(input.reset_timezone.trim())
     .bind(input.report_interval)
     .bind(input.collect_interval)
-    .bind(input.rx_correction)
-    .bind(input.tx_correction)
+    .bind(rx_correction)
+    .bind(tx_correction)
     .bind(input.agent_mirror.trim().trim_end_matches('/'))
     .bind(i64::from(input.agent_remote_control))
     .bind(i64::from(input.offline_notify_disabled))
     .bind(i64::from(input.auto_update))
     .bind(timestamp)
     .bind(id)
-    .execute(db.pool())
+    .execute(&mut *transaction)
     .await?;
-    Ok(result.rows_affected() > 0)
+    // Keep the snapshot and calibration atomic, without changing last-seen.
+    let latest: Option<String> =
+        sqlx::query_scalar(db.sql("SELECT latest_json FROM server_latest_state WHERE server_id=?"))
+            .bind(id)
+            .fetch_optional(&mut *transaction)
+            .await?;
+    if let Some(latest) = latest.filter(|value| !value.is_empty() && value != "{}") {
+        let mut report: AgentReport = serde_json::from_str(&latest)?;
+        report.net_rx_total = traffic.used_rx.saturating_add(rx_correction).max(0);
+        report.net_tx_total = traffic.used_tx.saturating_add(tx_correction).max(0);
+        sqlx::query(db.sql("UPDATE server_latest_state SET latest_json=? WHERE server_id=?"))
+            .bind(serde_json::to_string(&report)?)
+            .bind(id)
+            .execute(&mut *transaction)
+            .await?;
+    }
+    transaction.commit().await?;
+    Ok(true)
 }
 
 pub async fn delete_server(db: &Database, id: &str) -> Result<bool> {

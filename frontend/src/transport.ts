@@ -42,6 +42,7 @@ export function reconnectDelay(attempt: number, randomValue = Math.random()) {
 
 interface LiveTransportHandlers {
   onBatch: (updates: BatchUpdate[]) => void;
+  onServerUpdated: (serverId: string) => void;
   onConnectedChange: (connected: boolean) => void;
 }
 
@@ -177,6 +178,8 @@ export function connectLive(
         const message = await decodeMessage(data);
         if (socket === current && message.type === "batchUpdate" && Array.isArray(message.updates)) {
           handlers.onBatch(message.updates as BatchUpdate[]);
+        } else if (socket === current && message.type === "serverUpdated" && typeof message.serverId === "string") {
+          handlers.onServerUpdated(message.serverId);
         }
       }).catch(() => {
         if (socket === current) closeCurrentSocket(true);

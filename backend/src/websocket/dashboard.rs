@@ -12,6 +12,20 @@ use std::time::Duration;
 
 const MAX_DASHBOARD_MESSAGE_BYTES: usize = 8 * 1024;
 
+pub fn refresh_server(state: &AppState, server_id: &str) {
+    if state.dashboard_tx.receiver_count() == 0 {
+        return;
+    }
+    if let Ok(payload) = nodeflare_telemetry::encode(&serde_json::json!({
+        "type": "serverUpdated", "serverId": server_id,
+    })) {
+        let _ = state.dashboard_tx.send(super::DashboardEvent {
+            server_id: server_id.to_string(),
+            payload: payload.into(),
+        });
+    }
+}
+
 #[derive(Deserialize)]
 pub struct DashboardQuery {
     server_id: Option<String>,

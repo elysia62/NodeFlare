@@ -272,8 +272,8 @@ export interface ServerInput {
   report_interval: number;
   reset_timezone: string;
   collect_interval: number;
-  rx_correction: number;
-  tx_correction: number;
+  net_rx_total?: number;
+  net_tx_total?: number;
   agent_mirror: string;
   agent_remote_control: boolean;
   offline_notify_disabled: boolean;

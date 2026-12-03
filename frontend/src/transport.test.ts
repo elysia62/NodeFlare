@@ -76,8 +76,10 @@ function transportHarness() {
   FakeSocket.instances = [];
   const connections: boolean[] = [];
   const batches: BatchUpdate[][] = [];
+  const refreshed: string[] = [];
   const observation = createNodeObservation();
   const handlers = {
+    onServerUpdated: (serverId: string) => { refreshed.push(serverId); },
     onBatch: (batch) => { batches.push(batch); },
     onConnectedChange: (connected: boolean) => {
       connections.push(connected);
@@ -90,6 +92,7 @@ function transportHarness() {
     sockets: FakeSocket.instances,
     connections,
     batches,
+    refreshed,
     timers,
     dispose,
     observation,
@@ -129,6 +132,21 @@ function transportHarness() {
 }
 
 describe("live connection lifecycle", () => {
+  test("requests a snapshot after server edits and ignores stale notifications", async () => {
+    const h = transportHarness();
+    try {
+      h.sockets[0].open();
+      h.sockets[0].receive(compressed({ type: "serverUpdated", serverId: "node/1" }));
+      await settle();
+      expect(h.refreshed).toEqual(["node/1"]);
+      expect(h.batches).toEqual([]);
+      h.sockets[0].receive(compressed({ type: "serverUpdated", serverId: "stale" }));
+      h.replace(null);
+      await settle();
+      expect(h.refreshed).toEqual(["node/1"]);
+    } finally { h.restore(); }
+  });
+
   test("times out a stalled handshake and retries", () => {
     const h = transportHarness();
     try {

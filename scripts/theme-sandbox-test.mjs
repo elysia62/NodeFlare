@@ -8,6 +8,7 @@ import { createServer } from 'node:net';
 import { pbkdf2Sync } from 'node:crypto';
 import { chromium } from 'playwright';
 import { testRestoreUpload } from './database-upload-test.mjs';
+import { testTrafficCalibration } from './traffic-calibration-test.mjs';
 
 const root = resolve(import.meta.dirname, '..');
 const directory = await mkdtemp(join(tmpdir(), 'nodeflare-theme-sandbox-'));
@@ -161,8 +162,9 @@ try {
   // Even direct navigation cannot regain a normal document origin.
   await page.goto(origin + frameSource.src);
   assert.equal(await page.evaluate(() => { try { return document.cookie; } catch { return 'blocked'; } }), 'blocked');
-  passed = true;
   console.log('theme sandbox: deep links, anchors, router/bridge navigation, history, preview, modules, CSS, fetch, WebSocket, private access and admin isolation passed');
+  await testTrafficCalibration(origin, context, request);
+  passed = true;
 } finally {
   await browser?.close();
   const stopped = new Promise(resolve => backend.once('exit', resolve));

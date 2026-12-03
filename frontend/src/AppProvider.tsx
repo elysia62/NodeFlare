@@ -280,6 +280,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
     let active = true;
     const playback = livePlayback.current;
     const disconnect = connectLive({ serverId: selectedId }, {
+      onServerUpdated: () => { void reload(true); },
       onBatch: (updates) => {
         playback.enqueue(updates, serversRef.current);
       },

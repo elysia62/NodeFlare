@@ -35,10 +35,11 @@ pub struct DatabaseMigrationInput {
 }
 
 pub async fn servers_get(State(state): State<Arc<AppState>>) -> Result<Response, ApiResponse> {
-    let live = state.live_reports.read().await.clone();
+    let live = state.live_reports.read().await;
     let mut servers = crate::db::queries::list_servers_with_live(&state.db, true, &live)
         .await
         .map_err(ApiResponse::internal)?;
+    drop(live);
     let agents = state.agents.read().await;
     for server in &mut servers {
         server.remote_control = agents
@@ -71,13 +72,36 @@ pub async fn server_patch(
 ) -> Result<Response, ApiResponse> {
     validate_id(&id)?;
     validate_server(&input).map_err(ApiResponse::bad_request)?;
+    // Wait for in-flight reports and flush the live tail before calculating an
+    // absolute total. Replayed samples after reconnect must not count it twice.
+    let mut agents = state.agents.write().await;
+    if let Some(connection) = agents.get(&id) {
+        connection
+            .ingest
+            .lock()
+            .await
+            .flush(&state.db)
+            .await
+            .map_err(ApiResponse::internal)?;
+    }
+    let mut live = state.live_reports.write().await;
     if !crate::db::queries::update_server(&state.db, &id, &input)
         .await
         .map_err(ApiResponse::internal)?
     {
         return Err(ApiResponse::not_found("节点不存在"));
     }
-    state.disconnect_agent(&id).await;
+    live.remove(&id);
+    if let Some(connection) = agents.remove(&id) {
+        let _ = connection
+            .sender
+            .try_send(crate::websocket::AgentCommand::Close);
+    }
+    drop(live);
+    drop(agents);
+    if !input.hidden {
+        crate::websocket::dashboard::refresh_server(&state, &id);
+    }
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
@@ -969,6 +993,10 @@ fn validate_server(input: &ServerInput) -> Result<(), &'static str> {
         return Err("地区、分组或标签字段过长");
     }
     if input.traffic_limit < 0
+        || input.net_rx_total.is_some_and(|value| value < 0)
+        || input.net_tx_total.is_some_and(|value| value < 0)
+        || input.net_rx_total.is_some() && input.rx_correction.is_some()
+        || input.net_tx_total.is_some() && input.tx_correction.is_some()
         || !matches!(
             input.traffic_limit_type.as_str(),
             "sum" | "max" | "min" | "up" | "down"
@@ -1208,9 +1236,8 @@ use nodeflare_telemetry::probe::valid_probe_host as valid_ping_target;
 mod server_validation_tests {
     use super::*;
 
-    #[test]
-    fn price_must_be_nonnegative_and_is_independent_of_visibility() {
-        let mut input: ServerInput = serde_json::from_value(serde_json::json!({
+    fn server_input() -> ServerInput {
+        serde_json::from_value(serde_json::json!({
             "name": "Price test", "region": "", "group_name": "", "tags": "",
             "hidden": false, "expires_at": null, "traffic_limit": 0,
             "traffic_limit_type": "sum", "price": 0, "billing_cycle": 30,
@@ -1219,7 +1246,30 @@ mod server_validation_tests {
             "rx_correction": 0, "tx_correction": 0, "agent_mirror": "", "agent_remote_control": false,
             "offline_notify_disabled": false, "auto_update": true
         }))
-        .unwrap();
+        .unwrap()
+    }
+
+    #[test]
+    fn traffic_totals_are_nonnegative_and_cannot_conflict_with_corrections() {
+        let mut input = server_input();
+        input.net_rx_total = Some(100);
+        assert!(validate_server(&input).is_err());
+        input.rx_correction = None;
+        assert!(validate_server(&input).is_ok());
+        input.net_rx_total = Some(-1);
+        assert!(validate_server(&input).is_err());
+        input.net_rx_total = Some(0);
+        input.net_tx_total = Some(100);
+        assert!(validate_server(&input).is_err());
+        input.tx_correction = None;
+        assert!(validate_server(&input).is_ok());
+        input.net_tx_total = Some(-1);
+        assert!(validate_server(&input).is_err());
+    }
+
+    #[test]
+    fn price_must_be_nonnegative_and_is_independent_of_visibility() {
+        let mut input = server_input();
         for timezone in [
             "UTC",
             "Asia/Shanghai",
