@@ -206,6 +206,10 @@ describe("Agent rollback backup retention", () => {
 
 describe("Windows update process lifecycle", () => {
   const powershell = Bun.which("pwsh");
+  // Sleeps are mocked; this budget covers PowerShell cold startup on CI.
+  // Keep the test deadline longer so a process timeout reports its cause.
+  const processTimeout = 30_000;
+  const testTimeout = processTimeout + 5_000;
   for (const kind of ["server", "agent"] as const) {
     const source = readFileSync(new URL(kind === "server" ? "../../install.ps1" : "../../agent/install.ps1", import.meta.url), "utf8");
     const stop = kind === "server" ? "Stop-Server" : "Stop-Agent";
@@ -236,10 +240,12 @@ describe("Windows update process lifecycle", () => {
           function Write-InstallError([string]$Message) { throw $Message }
           ${powershellFunction(source, stop)}
           try { ${stop}; Write-Output "replaced:$script:Ticks" } catch { Write-Output blocked; exit 1 }
-        `], { env: { ...process.env, TEST_MODE: mode }, encoding: "utf8", timeout: 10_000 });
-        expect(result.status).toBe(mode === "stops" ? 0 : 1);
+        `], { env: { ...process.env, TEST_MODE: mode }, encoding: "utf8", timeout: processTimeout });
+        expect(result.error).toBeUndefined();
+        expect(result.signal).toBeNull();
+        expect(result.status, result.stderr).toBe(mode === "stops" ? 0 : 1);
         expect(result.stdout.trim()).toBe(mode === "stops" ? "replaced:2" : "blocked");
-      }, 30_000);
+      }, testTimeout);
     }
   }
 
@@ -262,8 +268,10 @@ describe("Windows update process lifecycle", () => {
         $HadPreviousInstall = $HadPreviousShare = $true
         ${powershellFunction(source, "Restore-ServerFiles")}
         Restore-ServerFiles
-      `], { env: { ...process.env, TEST_DIRECTORY: directory }, encoding: "utf8", timeout: 10_000 });
-      expect(result.status).toBe(0);
+      `], { env: { ...process.env, TEST_DIRECTORY: directory }, encoding: "utf8", timeout: processTimeout });
+      expect(result.error).toBeUndefined();
+      expect(result.signal).toBeNull();
+      expect(result.status, result.stderr).toBe(0);
       expect(readFileSync(join(directory, "install", "nodeflare.exe"), "utf8")).toBe("previous-server");
       expect(readFileSync(join(directory, "install", "share", "index.html"), "utf8")).toBe("previous-frontend");
       expect(readFileSync(join(directory, "install", "agent.exe"), "utf8")).toBe("newer-agent");
@@ -271,5 +279,5 @@ describe("Windows update process lifecycle", () => {
     } finally {
       rmSync(directory, { recursive: true, force: true });
     }
-  }, 30_000);
+  }, testTimeout);
 });

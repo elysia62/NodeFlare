@@ -9,6 +9,7 @@ COPY package.json bun.lock ./
 COPY frontend/package.json ./frontend/package.json
 RUN bun install --frozen-lockfile
 COPY frontend/ ./frontend/
+COPY shared/password-vectors.json ./shared/password-vectors.json
 ARG NODEFLARE_VERSION=1.0.0
 ENV VITE_NODEFLARE_VERSION=${NODEFLARE_VERSION}
 RUN bun run --cwd frontend build

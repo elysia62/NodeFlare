@@ -73,6 +73,9 @@ describe("server uninstall ownership", () => {
 
 describe("Windows uninstall ownership", () => {
   const powershell = Bun.which("pwsh");
+  // Match the other PowerShell fixtures, including cold startup on CI.
+  const processTimeout = 30_000;
+  const testTimeout = processTimeout + 5_000;
   for (const kind of ["server", "agent"] as const) {
     const source = readFileSync(new URL(kind === "server" ? "../../install.ps1" : "../../agent/install.ps1", import.meta.url), "utf8");
     const branch = kind === "server"
@@ -115,7 +118,9 @@ describe("Windows uninstall ownership", () => {
           $StateDir = Join-Path $DataDir "Agent"
           if ($env:TEST_KIND -eq "server") { $DataDir = Join-Path $DataDir "Server" }
           ${branch}
-        `], { env: { ...process.env, TEST_DIRECTORY: directory, TEST_KIND: kind }, encoding: "utf8", timeout: 10_000 });
+        `], { env: { ...process.env, TEST_DIRECTORY: directory, TEST_KIND: kind }, encoding: "utf8", timeout: processTimeout });
+        expect(result.error).toBeUndefined();
+        expect(result.signal).toBeNull();
         expect(result.stderr).toBe("");
         expect(result.status).toBe(0);
         const peerPaths = kind === "server"
@@ -132,7 +137,7 @@ describe("Windows uninstall ownership", () => {
       } finally {
         rmSync(directory, { recursive: true, force: true });
       }
-    }, 30_000);
+    }, testTimeout);
   }
 });
 
