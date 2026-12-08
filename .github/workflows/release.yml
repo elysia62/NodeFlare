@@ -12,6 +12,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
 # The ubuntu-latest label migrates to Ubuntu 26 on 2026-10-19, so pin Ubuntu 24.04
 # explicitly until the build and smoke tests are validated on the newer image.
 # macOS 14 runners retired on 2026-11-02; use macOS 15 for ARM64 builds.
@@ -129,6 +133,8 @@ jobs:
         run: cargo fmt --manifest-path agent/Cargo.toml -- --check
       - name: Check telemetry formatting
         run: cargo fmt --manifest-path shared/Cargo.toml -- --check
+      - name: Lint telemetry crate
+        run: CARGO_TARGET_DIR=target/backend cargo clippy --locked --manifest-path shared/Cargo.toml --all-targets -- -D warnings
       - name: Test telemetry codec
         run: CARGO_TARGET_DIR=target/backend cargo test --locked --manifest-path shared/Cargo.toml
       - name: Lint backend
@@ -849,3 +855,38 @@ jobs:
           body_path: CHANGELOG.md
           files: release-assets/*
           fail_on_unmatched_files: true
+
+  docker-check:
+    name: Build and verify Docker image
+    if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+    needs: metadata
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Build image for smoke test
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/amd64
+          build-args: |
+            NODEFLARE_VERSION=${{ needs.metadata.outputs.version }}
+          tags: nodeflare:smoke
+          load: true
+          provenance: false
+          cache-from: type=gha,scope=nodeflare-amd64
+          cache-to: ${{ github.event_name == 'push' && 'type=gha,mode=max,scope=nodeflare-amd64' || '' }}
+      - name: Verify version, startup and frontend assets
+        env:
+          NODEFLARE_VERSION: ${{ needs.metadata.outputs.version }}
+        run: sh scripts/smoke-test-docker.sh nodeflare:smoke
+
+  docker-publish:
+    name: Publish Docker Hub image
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [metadata, security, quality]
+    uses: ./.github/workflows/docker.yml
+    secrets: inherit

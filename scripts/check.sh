@@ -26,6 +26,7 @@ step() {
 step "lint（前端）" bun run lint:frontend
 step "类型检查（前端）" bun run --cwd frontend tsc -b
 step "测试（前端）" bun test --cwd frontend
+step "类型检查（E2E）" bun run test:e2e:types
 step "构建（前端）" bun run build:frontend
 
 # Shell 与 PowerShell 语法
@@ -50,6 +51,7 @@ fi
 for crate in backend agent shared; do
   step "格式检查（$crate）" cargo fmt --manifest-path "$crate/Cargo.toml" -- --check
 done
+step "lint（telemetry）" env CARGO_TARGET_DIR=target/backend cargo clippy --locked --manifest-path shared/Cargo.toml --all-targets -- -D warnings
 step "lint（后端）" env CARGO_TARGET_DIR=target/backend cargo clippy --locked --manifest-path backend/Cargo.toml --all-targets -- -D warnings
 step "lint（agent）" env CARGO_TARGET_DIR=target/agent cargo clippy --locked --manifest-path agent/Cargo.toml --all-targets -- -D warnings
 step "测试（telemetry）" env CARGO_TARGET_DIR=target/backend cargo test --locked --manifest-path shared/Cargo.toml

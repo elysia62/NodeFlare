@@ -73,28 +73,49 @@ test.describe("切标签页（真实数据）", () => {
       Object.defineProperty(document, "hidden", { value: true, configurable: true });
       document.dispatchEvent(new Event("visibilitychange"));
     });
-    // 超过 SNAPSHOT_MAX_AGE_MS（= 2 × 15s）
-    await page.waitForTimeout(35_000);
-    await page.evaluate(() => {
-      Object.defineProperty(document, "hidden", { value: false, configurable: true });
-      document.dispatchEvent(new Event("visibilitychange"));
+    // 暂缓切回瞬间的新快照和 WS 帧，确认在没有新数据时不会谎报在线。
+    let releaseBootstrap!: () => void;
+    const bootstrapGate = new Promise<void>((resolve) => {
+      releaseBootstrap = resolve;
     });
+    await page.route("**/api/bootstrap*", async (route) => {
+      await bootstrapGate;
+      await route.continue();
+    });
+    await page.routeWebSocket(/\/api\/ws/, (ws) => {
+      ws.onMessage((message) => {
+        if (message === "ping") ws.send("pong");
+      });
+    });
+    try {
+      // 超过 SNAPSHOT_MAX_AGE_MS（= 2 × 15s）
+      await page.waitForTimeout(35_000);
+      await page.evaluate(() => {
+        Object.defineProperty(document, "hidden", { value: false, configurable: true });
+        document.dispatchEvent(new Event("visibilitychange"));
+      });
 
-    // 允许 pending（诚实等待）或 offline，但必须有新数据支撑才允许 online
-    const card = dash.card(label);
-    const text = (await card.textContent()) ?? "";
-    const isPending = text.includes("待刷新");
-    const isOnline = await card.evaluate((el) => el.classList.contains("online"));
-    if (!isPending && isOnline) {
-      // 若显示在线，说明新快照已到达，属正常
-      console.log("新数据已到达，恢复在线");
+      // 新数据到达前，必须是 pending（待刷新）或 offline，绝不能谎报 online
+      const card = dash.card(label);
+      await expect(card).toBeVisible();
+      await expect(card, "超过快照宽限期且未收到新数据时不应谎报在线").not.toHaveClass(/online/);
+      await expect(card).toHaveClass(/pending|offline/);
+    } finally {
+      releaseBootstrap();
+      await page.unroute("**/api/bootstrap*");
     }
-    expect(await card.isVisible()).toBe(true);
+
+    // 放行刷新后，真实新数据到达应恢复在线
+    await expect(dash.card(label)).toHaveClass(/online/);
   });
 });
 
 test.describe("卡片跳转后返回看板（真实数据）", () => {
   test.skip(({ browserName }) => browserName !== "chromium", "仅在 chromium 下运行");
+
+  test.beforeEach(async ({ page }) => {
+    test.skip(!(await liveReady(page)), `后端 ${BASE} 无可用节点，跳过`);
+  });
 
   /**
    * 详情页的 WS 只订阅单节点，看板快照可能因此超过 30s 宽限期。

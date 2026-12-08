@@ -37,30 +37,34 @@ function anchoredBootstrap(ageSeconds = 5) {
   return data;
 }
 
-/** 由 fixture 派生的一个批次更新，时间戳锚定在固定的过去时刻。 */
+/** 由 fixture 派生的一个批次更新，使用真实前端协议并将时间戳锚定在固定时刻。 */
 function batchUpdate() {
   const now = Math.floor(VISUAL_NOW / 1000);
   const server = anchoredBootstrap().servers[0];
   return {
     type: "batchUpdate",
+    ts: now,
     updates: [
       {
-        server_id: server.id,
-        timestamp: now,
-        metrics: {
-          cpu: 12.5,
-          load1: 0.4,
-          load5: 0.5,
-          load15: 0.6,
-          mem_used: 1_073_741_824,
-          mem_total: 8_589_934_592,
-          disk_used: 7_516_192_768,
-          disk_total: 128_849_018_880,
-          net_in: 4096,
-          net_out: 2048,
-          uptime: 172_800,
-        },
-        info: {},
+        serverId: server.id,
+        samples: [
+          {
+            ts: now,
+            data: {
+              cpu: server.cpu,
+              load1: server.load1,
+              load5: server.load5,
+              load15: server.load15,
+              mem_used: server.mem_used,
+              mem_total: server.mem_total,
+              disk_used: server.disk_used,
+              disk_total: server.disk_total,
+              net_in: server.net_in,
+              net_out: server.net_out,
+              uptime: server.uptime,
+            },
+          },
+        ],
       },
     ],
   };
@@ -72,6 +76,9 @@ async function stubBackend(page: Page, bootstrap = anchoredBootstrap()) {
     route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(bootstrap) }),
   );
   await page.routeWebSocket(/\/api\/ws/, (ws) => {
+    ws.onMessage((message) => {
+      if (message === "ping") ws.send("pong");
+    });
     ws.send(gzipSync(JSON.stringify(batchUpdate())));
   });
 }
@@ -85,10 +92,9 @@ test.describe("真实数据路径视觉", () => {
     await expect(page).toHaveScreenshot("real-dashboard.png", { fullPage: true });
   });
 
-  test("待刷新状态（喂入陈旧快照）", async ({ page }) => {
-    // 待刷新的条件是「没有可用的流证据，且快照已过期」。只要 bootstrap 还在
-    // 正常轮询，snapshotAt 就会被不断刷新，所以让响应带上已超出离线阈值的
-    // 时间戳，等价于真实环境中「agent 停止上报」时卡片的样子。
+  test("离线状态（喂入过期节点时间戳）", async ({ page }) => {
+    // 快照本身刚到达，但其中节点最后上报时间戳已远超离线阈值，
+    // 等价于真实环境中「agent 停止上报 1 小时」时卡片的离线外观。
     const stale = anchoredBootstrap();
     const staleAt = Math.floor(VISUAL_NOW / 1000) - 3600;
     for (const server of stale.servers) {
@@ -97,14 +103,18 @@ test.describe("真实数据路径视觉", () => {
     await page.route("**/api/bootstrap*", (route) =>
       route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(stale) }),
     );
-    await page.routeWebSocket(/\/api\/ws/, () => {
-      // 不发任何帧：没有流证据，页面只能依赖快照
+    await page.routeWebSocket(/\/api\/ws/, (ws) => {
+      // 不推送业务帧：没有流证据，页面只能依赖快照
+      ws.onMessage((message) => {
+        if (message === "ping") ws.send("pong");
+      });
     });
 
     const dash = new Dashboard(page);
     await dash.open({ path: "/" });
     await page.waitForTimeout(3000);
     await dash.settle();
+    await expect(dash.cards.first()).toHaveClass(/offline/);
     await expect(page).toHaveScreenshot("real-dashboard-stale.png", { fullPage: true });
   });
 });

@@ -1,19 +1,13 @@
 name: Publish Docker Hub image
 
 on:
-  push:
-    tags:
-      - "v*.*.*"
+  workflow_call:
 
 permissions:
   contents: read
 
 env:
   IMAGE_NAME: gxmandppx/nodeflare
-
-concurrency:
-  group: docker-hub-${{ github.ref }}
-  cancel-in-progress: false
 
 # The ubuntu-latest label migrates to Ubuntu 26 on 2026-10-19, so pin Ubuntu 24.04
 # explicitly until the build and smoke tests are validated on the newer image.

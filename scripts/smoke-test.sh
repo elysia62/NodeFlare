@@ -201,7 +201,7 @@ request -H "Authorization: Bearer $admin_token" -X POST \
   jq -e '.database.size_bytes > 0 and .reclaimed_bytes >= 0' >/dev/null
 
 step "database backup and restore"
-backup_file=$(mktemp /tmp/nodeflare-backup.XXXXXX.zip)
+backup_file=$(mktemp "${TMPDIR:-/tmp}/nodeflare-backup.XXXXXX")
 request -H "Authorization: Bearer $admin_token" -H "X-NodeFlare-Password: $password_derived" \
   "$MONITOR_BASE_URL/api/admin/database/backup" > "$backup_file"
 [ -s "$backup_file" ]

@@ -11,6 +11,9 @@ if [ ! -f backend/config.toml ]; then
   exit 1
 fi
 
+NODEFLARE_VERSION=$(sh scripts/resolve-version.sh)
+export NODEFLARE_VERSION
+
 echo "构建前端..."
 sh scripts/build-frontend.sh
 
