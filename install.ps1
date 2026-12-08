@@ -262,6 +262,7 @@ $Archive = Join-Path $TemporaryDir $Asset
 $PackageDir = Join-Path $TemporaryDir "package"
 $PreviousInstall = Join-Path $TemporaryDir "previous-install"
 $InstallChanged = $false
+$NewConfig = $false
 $HadPreviousInstall = $false
 $HadPreviousShare = $false
 $PreviousTaskXml = $null
@@ -361,14 +362,14 @@ try {
   Write-Step "正在替换程序文件"
   Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false -ErrorAction SilentlyContinue
   New-Item -ItemType Directory -Path $InstallDir, $DataDir, $ThemeDir -Force | Out-Null
+  & icacls.exe $DataDir /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' | Out-Null
+  if ($LASTEXITCODE -ne 0) { Stop-Install "无法限制配置和数据目录权限" }
   Remove-Item -LiteralPath $ShareDir -Recurse -Force -ErrorAction SilentlyContinue
   Copy-Item -LiteralPath (Join-Path $PackageDir "share") -Destination $ShareDir -Recurse -Force
   Copy-Item -LiteralPath $PackageServer -Destination $ServerFile -Force
   if ($NewConfig) {
     Write-Config $Username $Password $DatabaseUrl $Port
   }
-  & icacls.exe $DataDir /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' | Out-Null
-  if ($LASTEXITCODE -ne 0) { Stop-Install "无法限制配置和数据目录权限" }
 
   $Action = New-ScheduledTaskAction -Execute $ServerFile -Argument "--config `"$ConfigFile`"" -WorkingDirectory $DataDir
   $Trigger = New-ScheduledTaskTrigger -AtStartup
@@ -391,6 +392,9 @@ try {
       Stop-Server
       Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false -ErrorAction SilentlyContinue
       Restore-ServerFiles
+      if ($NewConfig -and (Test-Path -LiteralPath $ConfigFile)) {
+        Remove-Item -LiteralPath $ConfigFile -Force -ErrorAction SilentlyContinue
+      }
       if ($null -ne $PreviousTaskXml) {
         Register-ScheduledTask -TaskName $TaskName -Xml $PreviousTaskXml -Force | Out-Null
         Start-ScheduledTask -TaskName $TaskName -ErrorAction Stop

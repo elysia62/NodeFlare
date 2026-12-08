@@ -232,6 +232,19 @@ pub(crate) fn set_live_read_timeout(
     }
 }
 
+pub(crate) fn set_live_write_timeout(
+    socket: &mut LiveSocket,
+    timeout: Option<Duration>,
+) -> io::Result<()> {
+    match socket.get_mut() {
+        tungstenite::stream::MaybeTlsStream::Plain(stream) => stream.set_write_timeout(timeout),
+        tungstenite::stream::MaybeTlsStream::Rustls(stream) => {
+            stream.sock.set_write_timeout(timeout)
+        }
+        _ => Ok(()),
+    }
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct LiveAck {
@@ -267,6 +280,7 @@ pub(crate) enum LiveRead {
     RemoteTask(RemoteTaskMessage),
     TaskResultAck(String),
     Rejected(Vec<i64>),
+    Activity,
     Closed,
     Pending,
 }
@@ -279,10 +293,13 @@ pub(crate) fn read_live_ack(socket: &mut LiveSocket) -> Result<LiveRead> {
             };
             match value.get("type").and_then(serde_json::Value::as_str) {
                 Some("rejected_samples") => {
-                    let timestamps =
-                        serde_json::from_value::<Vec<i64>>(value["timestamps"].clone())?;
+                    let Ok(timestamps) =
+                        serde_json::from_value::<Vec<i64>>(value["timestamps"].clone())
+                    else {
+                        return Ok(LiveRead::Pending);
+                    };
                     if timestamps.len() > telemetry::MAX_SAMPLES {
-                        return Err("too many rejected sample timestamps".into());
+                        return Ok(LiveRead::Pending);
                     }
                     Ok(LiveRead::Rejected(timestamps))
                 }
@@ -332,8 +349,9 @@ pub(crate) fn read_live_ack(socket: &mut LiveSocket) -> Result<LiveRead> {
         }
         Ok(Message::Ping(payload)) => {
             socket.send(Message::Pong(payload))?;
-            Ok(LiveRead::Pending)
+            Ok(LiveRead::Activity)
         }
+        Ok(Message::Pong(_)) => Ok(LiveRead::Activity),
         Ok(Message::Close(_)) => Ok(LiveRead::Closed),
         Ok(_) => Ok(LiveRead::Pending),
         Err(WebSocketError::Io(error))
@@ -396,7 +414,7 @@ pub(crate) fn wait_for_live_ack(
             }
             LiveRead::Rejected(values) => return Ok(LiveRead::Rejected(values)),
             LiveRead::Closed => return Ok(LiveRead::Closed),
-            LiveRead::Pending => {}
+            LiveRead::Activity | LiveRead::Pending => {}
         }
     }
 }
@@ -499,6 +517,8 @@ pub(crate) fn live_sender_loop(endpoint: &str, token: &str, worker: LiveSenderWo
     let mut accepted_through = persisted_through.load(Ordering::Acquire);
     let mut next_send_at = Instant::now();
     let mut next_probe_at = Instant::now();
+    let mut last_ping_at = Instant::now();
+    let mut last_inbound_at = Instant::now();
     let mut remote_executor = match RemoteExecutor::new(remote_control) {
         Ok(executor) => executor,
         Err(error) => {
@@ -511,7 +531,9 @@ pub(crate) fn live_sender_loop(endpoint: &str, token: &str, worker: LiveSenderWo
             match connect_live(endpoint, token, remote_executor.disabled_reason.is_none()) {
                 Ok((mut connected, offset_ms)) => {
                     observe_clock(&clock, offset_ms);
+                    // Reset write timeout from the leftover handshake budget to a full IO timeout.
                     if set_live_read_timeout(&mut connected, Some(LIVE_HINT_READ_TIMEOUT)).is_err()
+                        || set_live_write_timeout(&mut connected, Some(LIVE_WRITE_TIMEOUT)).is_err()
                     {
                         thread::sleep(backoff.next_delay());
                         continue;
@@ -522,6 +544,8 @@ pub(crate) fn live_sender_loop(endpoint: &str, token: &str, worker: LiveSenderWo
                     accepted_through = persisted_through.load(Ordering::Acquire);
                     next_send_at = Instant::now();
                     next_probe_at = Instant::now();
+                    last_ping_at = Instant::now();
+                    last_inbound_at = Instant::now();
                 }
                 Err(error) => {
                     stats.live_connect_failed();
@@ -536,6 +560,9 @@ pub(crate) fn live_sender_loop(endpoint: &str, token: &str, worker: LiveSenderWo
             && flush_remote_results(connected, &mut remote_executor).is_err()
         {
             socket = None;
+            accepted_through = persisted_through.load(Ordering::Acquire);
+            next_send_at = Instant::now();
+            next_probe_at = Instant::now();
             thread::sleep(backoff.next_delay());
             continue;
         }
@@ -582,14 +609,28 @@ pub(crate) fn live_sender_loop(endpoint: &str, token: &str, worker: LiveSenderWo
 
             let mut drop_socket = false;
             if let Some(connected) = socket.as_mut() {
-                if flush_remote_results(connected, &mut remote_executor).is_err()
-                    || set_live_read_timeout(connected, Some(LIVE_HINT_READ_TIMEOUT)).is_err()
+                if last_ping_at.elapsed() >= LIVE_KEEPALIVE_PING_INTERVAL {
+                    if last_inbound_at.elapsed() >= LIVE_KEEPALIVE_TIMEOUT
+                        || connected.send(Message::Ping(Vec::new().into())).is_err()
+                    {
+                        drop_socket = true;
+                    } else {
+                        last_ping_at = Instant::now();
+                    }
+                }
+                if !drop_socket
+                    && (flush_remote_results(connected, &mut remote_executor).is_err()
+                        || set_live_read_timeout(connected, Some(LIVE_HINT_READ_TIMEOUT)).is_err())
                 {
                     drop_socket = true;
-                } else {
+                } else if !drop_socket {
                     match read_live_ack(connected) {
                         Ok(LiveRead::Closed) => drop_socket = true,
+                        Ok(LiveRead::Activity) => {
+                            last_inbound_at = Instant::now();
+                        }
                         Ok(LiveRead::Ack(ack)) => {
+                            last_inbound_at = Instant::now();
                             observe_persisted_through(&persisted_through, &ack);
                             if ack.persistence_error {
                                 stats.live_persistence_failed();
@@ -602,19 +643,23 @@ pub(crate) fn live_sender_loop(endpoint: &str, token: &str, worker: LiveSenderWo
                             }
                         }
                         Ok(LiveRead::Config(config)) => {
+                            last_inbound_at = Instant::now();
                             if let Ok(mut target) = remote_config.lock() {
                                 *target = Some(config);
                             }
                         }
                         Ok(LiveRead::RemoteTask(task)) => {
+                            last_inbound_at = Instant::now();
                             if accept_remote_task(connected, &mut remote_executor, task).is_err() {
                                 drop_socket = true;
                             }
                         }
                         Ok(LiveRead::TaskResultAck(task_id)) => {
+                            last_inbound_at = Instant::now();
                             remote_executor.acknowledge(&task_id);
                         }
                         Ok(LiveRead::Rejected(values)) => {
+                            last_inbound_at = Instant::now();
                             reject_live_samples(&pending, &rejected, values)
                         }
                         Ok(LiveRead::Pending) => {}
@@ -682,7 +727,11 @@ pub(crate) fn live_sender_loop(endpoint: &str, token: &str, worker: LiveSenderWo
             let reply = loop {
                 match wait_for_live_ack(socket, &remote_config, &mut remote_executor) {
                     Ok(LiveRead::Rejected(values)) => {
+                        last_inbound_at = Instant::now();
                         reject_live_samples(&pending, &rejected, values)
+                    }
+                    Ok(LiveRead::Activity) => {
+                        last_inbound_at = Instant::now();
                     }
                     reply => break reply,
                 }
@@ -690,6 +739,7 @@ pub(crate) fn live_sender_loop(endpoint: &str, token: &str, worker: LiveSenderWo
             match reply {
                 Ok(LiveRead::Closed) => drop_socket = true,
                 Ok(LiveRead::Ack(ack)) => {
+                    last_inbound_at = Instant::now();
                     observe_persisted_through(&persisted_through, &ack);
                     if ack.persistence_error {
                         stats.live_persistence_failed();
@@ -707,17 +757,17 @@ pub(crate) fn live_sender_loop(endpoint: &str, token: &str, worker: LiveSenderWo
                         }
                     }
                 }
-                // wait_for_live_ack consumes config and remote-task messages
-                // internally, so only Ack/Closed/Pending reach this match; these
-                // arms are kept defensively in case that contract changes.
                 Ok(LiveRead::Config(config)) => {
+                    last_inbound_at = Instant::now();
                     if let Ok(mut target) = remote_config.lock() {
                         *target = Some(config);
                     }
-                    drop_socket = true;
                 }
                 Ok(
-                    LiveRead::RemoteTask(_) | LiveRead::TaskResultAck(_) | LiveRead::Rejected(_),
+                    LiveRead::RemoteTask(_)
+                    | LiveRead::TaskResultAck(_)
+                    | LiveRead::Rejected(_)
+                    | LiveRead::Activity,
                 ) => {}
                 Ok(LiveRead::Pending) => {
                     eprintln!("live ACK timed out");

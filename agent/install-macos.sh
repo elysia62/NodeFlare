@@ -112,7 +112,7 @@ EOF
 }
 
 safe_value() {
-  case "$1" in *[!A-Za-z0-9_./:@-]*|'') return 1 ;; esac
+  case "$1" in *[!][A-Za-z0-9_./:@-]*|'') return 1 ;; esac
 }
 
 plist_value() {

@@ -114,7 +114,7 @@ EOF
 }
 
 safe_value() {
-  case "$1" in *[!A-Za-z0-9_./:@-]*|'') return 1 ;; esac
+  case "$1" in *[!][A-Za-z0-9_./:@-]*|'') return 1 ;; esac
 }
 
 load_installed_agent_config() {
@@ -199,7 +199,7 @@ if [ "${1:-}" = "--uninstall" ]; then
   [ "$#" -eq 1 ] || fail "--uninstall 不接受其它参数"
   [ "$(id -u)" -eq 0 ] || fail "请使用 root 权限执行卸载"
   log "正在停止并移除 Agent 服务"
-  service "$SERVICE_NAME" stop 2>/dev/null || true
+  stop_agent || true
   sysrc -x "${RC_NAME}_enable" >/dev/null 2>&1 || true
   rm -f "$SERVICE_FILE" "$AGENT_FILE"
   rm -rf "$STATE_DIR"

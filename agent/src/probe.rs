@@ -79,18 +79,48 @@ pub(crate) fn tcp_latency_probe_address(address: &SocketAddr) -> (f64, f64) {
 }
 
 pub(crate) fn ping_latency(output: &str) -> Option<f64> {
-    let marker = output
+    if let Some((offset, sub_ms)) = output
         .find("time=")
         .map(|index| (index + 5, false))
-        .or_else(|| output.find("time<").map(|index| (index + 5, true)))?;
-    if marker.1 {
-        return Some(0.5);
+        .or_else(|| output.find("time<").map(|index| (index + 5, true)))
+    {
+        if sub_ms {
+            return Some(0.5);
+        }
+        let value = output[offset..]
+            .chars()
+            .take_while(|character| character.is_ascii_digit() || *character == '.')
+            .collect::<String>();
+        return value.parse().ok();
     }
-    let value = output[marker.0..]
-        .chars()
-        .take_while(|character| character.is_ascii_digit() || *character == '.')
-        .collect::<String>();
-    value.parse().ok()
+    // Non-English Windows `ping.exe` localizes `time=` (e.g. `时间=12ms`, `时间<1ms`,
+    // `Zeit=12ms`). Match tokens ending in `ms` on reply lines containing `TTL=`
+    // so summary lines (`最短 = 12ms, 最长 = ...`) are never mistaken for replies.
+    let lower = output.to_ascii_lowercase();
+    if !lower.contains("ttl=") {
+        return None;
+    }
+    for token in output.split_whitespace() {
+        let lower_token = token.to_ascii_lowercase();
+        let Some(before_ms) = lower_token.strip_suffix("ms") else {
+            continue;
+        };
+        if let Some((_, raw)) = before_ms.rsplit_once('<')
+            && !raw.is_empty()
+            && raw
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || byte == b'.')
+        {
+            return Some(0.5);
+        }
+        if let Some((_, raw)) = before_ms.rsplit_once('=')
+            && !raw.is_empty()
+            && let Ok(parsed) = raw.parse::<f64>()
+        {
+            return Some(parsed);
+        }
+    }
+    None
 }
 
 pub(crate) fn ping_latencies(output: &str) -> Vec<f64> {
@@ -106,24 +136,23 @@ pub(crate) fn icmp_latency_probe(target: &str) -> (f64, f64) {
         return (-1.0, 100.0);
     };
     let destination = address.ip().to_string();
-    let mut ping = Command::new("ping");
+    #[cfg(target_os = "macos")]
+    let program = if address.is_ipv6() { "ping6" } else { "ping" };
+    #[cfg(not(target_os = "macos"))]
+    let program = "ping";
+    let mut ping = Command::new(program);
+    #[cfg(unix)]
+    ping.env("LC_ALL", "C");
     #[cfg(target_os = "linux")]
     ping.args(["-n", "-c", "4", "-W", "1", destination.as_str()]);
     #[cfg(any(target_os = "macos", target_os = "freebsd"))]
     ping.args(["-n", "-c", "4", "-W", "1000", destination.as_str()]);
     #[cfg(target_os = "windows")]
     ping.args(["-n", "4", "-w", "1000", destination.as_str()]);
-    let mut latencies = match ping.output() {
-        Ok(output) => ping_latencies(&String::from_utf8_lossy(&output.stdout)),
-        Err(error) => {
-            static WARNED: std::sync::atomic::AtomicBool =
-                std::sync::atomic::AtomicBool::new(false);
-            if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
-                eprintln!("ICMP probe unavailable: cannot execute ping: {error}");
-            }
-            return (-1.0, -1.0);
-        }
+    let Some(output) = output_with_timeout(ping, Duration::from_secs(6)) else {
+        return (-1.0, 100.0);
     };
+    let mut latencies = ping_latencies(&String::from_utf8_lossy(&output.stdout));
     latencies.truncate(PROBE_ATTEMPTS);
     let loss = (PROBE_ATTEMPTS - latencies.len()) as f64 * 100.0 / PROBE_ATTEMPTS as f64;
     if latencies.is_empty() {

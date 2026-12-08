@@ -161,7 +161,10 @@ pub(crate) fn execute_remote_task_with_timeout(
         command.args(["/C", task.command.as_str()]);
         command
     };
-    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
 
     let mut child = match command.spawn() {
         Ok(child) => child,
@@ -189,15 +192,13 @@ pub(crate) fn execute_remote_task_with_timeout(
             let stdout = receive_remote_output(&stdout, &mut child);
             let stderr = receive_remote_output(&stderr, &mut child);
             let output = remote_result_text(&stdout, &stderr);
+            let suffix = format!("等待命令结束失败：{error}");
+            let result = bounded_remote_message(&output, &suffix);
             return TaskResultMessage {
                 message_type: "task_result".to_string(),
                 task_id,
                 status: "failed".to_string(),
-                result: if output.is_empty() {
-                    format!("等待命令结束失败：{error}")
-                } else {
-                    format!("{output}\n等待命令结束失败：{error}")
-                },
+                result,
                 exit_code: Some(-1),
             };
         }
@@ -208,15 +209,13 @@ pub(crate) fn execute_remote_task_with_timeout(
 
     let Some(status) = status else {
         let timeout_seconds = timeout.as_secs().max(1);
+        let suffix = format!("命令执行超过 {timeout_seconds} 秒，已终止");
+        let result = bounded_remote_message(&output, &suffix);
         return TaskResultMessage {
             message_type: "task_result".to_string(),
             task_id,
             status: "failed".to_string(),
-            result: if output.is_empty() {
-                format!("命令执行超过 {timeout_seconds} 秒，已终止")
-            } else {
-                format!("{output}\n命令执行超过 {timeout_seconds} 秒，已终止")
-            },
+            result,
             exit_code: Some(-1),
         };
     };
@@ -547,22 +546,52 @@ pub(crate) fn write_remote_task_journal(
             .unwrap_or("remote-tasks"),
         std::process::id()
     ));
-    let mut file = OpenOptions::new()
-        .create(true)
-        .truncate(true)
-        .write(true)
-        .open(&temporary)?;
+    let mut open = OpenOptions::new();
+    open.create(true).truncate(true).write(true);
     #[cfg(unix)]
-    fs::set_permissions(&temporary, fs::Permissions::from_mode(0o600))?;
-    file.write_all(&encoded)?;
-    file.sync_all()?;
-    drop(file);
-    // fs::rename maps to MoveFileEx(MOVEFILE_REPLACE_EXISTING) on Windows, so it
-    // replaces the destination atomically; deleting it first would open a window
-    // where a crash loses the whole journal.
-    if let Err(error) = fs::rename(&temporary, path) {
+    open.mode(0o600);
+    let write_result = (|| -> Result<()> {
+        let mut file = open.open(&temporary)?;
+        #[cfg(unix)]
+        fs::set_permissions(&temporary, fs::Permissions::from_mode(0o600))?;
+        file.write_all(&encoded)?;
+        file.sync_all()?;
+        drop(file);
+        // fs::rename maps to MoveFileEx(MOVEFILE_REPLACE_EXISTING) on Windows, so it
+        // replaces the destination atomically; deleting it first would open a window
+        // where a crash loses the whole journal.
+        fs::rename(&temporary, path)?;
+        Ok(())
+    })();
+    if write_result.is_err() {
         let _ = fs::remove_file(&temporary);
-        return Err(error.into());
     }
-    Ok(())
+    write_result
+}
+
+fn bounded_remote_message(output: &str, suffix: &str) -> String {
+    let max_bytes = REMOTE_RESULT_OUTPUT_BYTES + 64;
+    let combined = if output.is_empty() {
+        suffix.to_string()
+    } else {
+        format!("{output}\n{suffix}")
+    };
+    if combined.len() <= max_bytes {
+        return combined;
+    }
+    let keep = max_bytes.saturating_sub(suffix.len() + 1);
+    let mut end = keep.min(output.len());
+    while end > 0 && !output.is_char_boundary(end) {
+        end -= 1;
+    }
+    let prefix = &output[..end];
+    if prefix.is_empty() {
+        let mut s_end = max_bytes.min(suffix.len());
+        while s_end > 0 && !suffix.is_char_boundary(s_end) {
+            s_end -= 1;
+        }
+        suffix[..s_end].to_string()
+    } else {
+        format!("{prefix}\n{suffix}")
+    }
 }

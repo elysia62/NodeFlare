@@ -114,7 +114,7 @@ glibc_is_supported() {
 }
 
 safe_value() {
-  case "$1" in *[!A-Za-z0-9_./:@-]*|'') return 1 ;; esac
+  case "$1" in *[!][A-Za-z0-9_./:@-]*|'') return 1 ;; esac
 }
 
 detect_init_system() {

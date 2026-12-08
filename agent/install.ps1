@@ -162,25 +162,12 @@ function Assert-Mirror([string]$Value) {
     )
   }
   if (
-    $Value -notmatch '^[A-Za-z0-9_./:@-]+$' -or
+    $Value -notmatch '^[A-Za-z0-9_./:@\[\]-]+$' -or
     -not $SecureScheme -or
     -not [string]::IsNullOrEmpty($Parsed.UserInfo)
   ) {
     Write-InstallError "下载加速前缀必须使用 HTTPS，且不能包含用户信息或查询参数"
   }
-}
-
-if ($Uninstall) {
-  Write-Step "正在停止并移除 Agent 服务"
-  Stop-Agent
-  Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false -ErrorAction SilentlyContinue
-  Remove-Item -LiteralPath $AgentFile -Force -ErrorAction SilentlyContinue
-  Remove-Item -LiteralPath $LauncherFile -Force -ErrorAction SilentlyContinue
-  Remove-Item -LiteralPath $StateDir -Recurse -Force -ErrorAction SilentlyContinue
-  try { [IO.Directory]::Delete($DataDir, $false) } catch [IO.IOException] { }
-  try { [IO.Directory]::Delete($InstallDir, $false) } catch [IO.IOException] { }
-  Write-Host "Agent 已卸载"
-  exit 0
 }
 
 if ($Status) {
@@ -196,6 +183,23 @@ if ($Status) {
 if (-not ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
   Write-InstallError "请使用管理员身份运行 PowerShell"
 }
+
+if ($Uninstall) {
+  Write-Step "正在停止并移除 Agent 服务"
+  Stop-Agent
+  Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false -ErrorAction SilentlyContinue
+  Remove-Item -LiteralPath $AgentFile -Force -ErrorAction SilentlyContinue
+  Remove-Item -LiteralPath $LauncherFile -Force -ErrorAction SilentlyContinue
+  Remove-Item -LiteralPath $StateDir -Recurse -Force -ErrorAction SilentlyContinue
+  try { [IO.Directory]::Delete($DataDir, $false) } catch [IO.IOException] { }
+  try { [IO.Directory]::Delete($InstallDir, $false) } catch [IO.IOException] { }
+  Write-Host "Agent 已卸载"
+  exit 0
+}
+
+try {
+  [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+} catch { }
 $NativeArchitecture = if ($env:PROCESSOR_ARCHITEW6432) { $env:PROCESSOR_ARCHITEW6432 } else { $env:PROCESSOR_ARCHITECTURE }
 if ($NativeArchitecture -ne "AMD64") {
   Write-InstallError "仅支持 Windows x64"

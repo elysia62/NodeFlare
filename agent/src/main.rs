@@ -30,6 +30,8 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
 #[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 #[cfg(unix)]
 use std::os::unix::process::CommandExt;
@@ -97,6 +99,9 @@ const MAX_PENDING_SPOOL_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_PENDING_SPOOL_LINE_BYTES: usize = 1024 * 1024;
 const LIVE_ACK_READ_TIMEOUT: Duration = Duration::from_secs(5);
 const LIVE_HINT_READ_TIMEOUT: Duration = Duration::from_millis(10);
+const LIVE_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+const LIVE_KEEPALIVE_PING_INTERVAL: Duration = Duration::from_secs(30);
+const LIVE_KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(90);
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
 const BASIC_INFO_REFRESH_INTERVAL: Duration = Duration::from_secs(5 * 60);
 const SLOW_METRICS_REFRESH_INTERVAL: Duration = Duration::from_secs(5);
@@ -570,6 +575,7 @@ fn sanitize_latency_tasks(tasks: &[LatencyTask]) -> Vec<LatencyTask> {
                 && parse_probe_target(&task.target, None).is_some()
                 && seen.insert(task.id.clone())
         })
+        .take(telemetry::AGENT_REPORT_MAX_LATENCY_RESULTS)
         .cloned()
         .collect()
 }
@@ -707,9 +713,11 @@ fn load_pending_spool(path: &Path) -> Result<Vec<Report>> {
 }
 
 fn append_pending_spool(path: &Path, report: &Report) -> Result<()> {
-    let mut file = OpenOptions::new().create(true).append(true).open(path)?;
+    let mut open = OpenOptions::new();
+    open.create(true).append(true);
     #[cfg(unix)]
-    fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+    open.mode(0o600);
+    let mut file = open.open(path)?;
     serde_json::to_writer(&mut file, report)?;
     file.write_all(b"\n")?;
     Ok(())
@@ -730,18 +738,29 @@ fn rewrite_pending_spool(path: &Path, samples: &[Report]) -> Result<()> {
             .unwrap_or("pending"),
         std::process::id()
     ));
-    let mut file = fs::File::create(&temporary)?;
+    let mut open = OpenOptions::new();
+    open.create(true).truncate(true).write(true);
     #[cfg(unix)]
-    fs::set_permissions(&temporary, fs::Permissions::from_mode(0o600))?;
-    for report in samples {
-        serde_json::to_writer(&mut file, report)?;
-        file.write_all(b"\n")?;
+    open.mode(0o600);
+    let write_result = (|| -> Result<()> {
+        let mut file = open.open(&temporary)?;
+        #[cfg(unix)]
+        fs::set_permissions(&temporary, fs::Permissions::from_mode(0o600))?;
+        for report in samples {
+            serde_json::to_writer(&mut file, report)?;
+            file.write_all(b"\n")?;
+        }
+        file.sync_data()?;
+        drop(file);
+        // fs::rename replaces the destination on Windows too, so no pre-delete is
+        // needed here (same reasoning as write_remote_task_journal).
+        fs::rename(&temporary, path)?;
+        Ok(())
+    })();
+    if write_result.is_err() {
+        let _ = fs::remove_file(&temporary);
     }
-    file.sync_data()?;
-    // fs::rename replaces the destination on Windows too, so no pre-delete is
-    // needed here (same reasoning as write_remote_task_journal).
-    fs::rename(&temporary, path)?;
-    Ok(())
+    write_result
 }
 
 /// Compacts the spool at most once per `SPOOL_REWRITE_MIN_INTERVAL`.
@@ -774,7 +793,11 @@ fn run(options: &CliOptions, once: bool, print_only: bool) -> Result<()> {
     let mut next_collect = Instant::now() + SAMPLE_INTERVAL;
     let mut next_latency: HashMap<String, Instant> = HashMap::new();
     let stats = Arc::new(runtime_stats::RuntimeStats::default());
-    let mut latency_executor = LatencyExecutor::new(Arc::clone(&stats))?;
+    // `--collect` prints one sample and exits; never spawn latency workers or
+    // touch a running daemon's spool/readiness files.
+    let mut latency_executor = (!print_only)
+        .then(|| LatencyExecutor::new(Arc::clone(&stats)))
+        .transpose()?;
     let mut pending_results = Vec::new();
     let spool_path = pending_spool_path()?;
     // Installation checks local initialization, not reachability of the hub.
@@ -794,25 +817,36 @@ fn run(options: &CliOptions, once: bool, print_only: bool) -> Result<()> {
     let mut rejected_spool_dirty = false;
     let mut next_rejected_spool_retry = Instant::now();
     let mut next_invalid_warning = Instant::now();
-    let mut pending_samples = load_pending_spool(&spool_path).unwrap_or_else(|error| {
-        eprintln!("pending report spool ignored: {error}");
+    let mut pending_samples = if print_only {
         Vec::new()
-    });
-    let loaded_len = pending_samples.len();
-    let loaded_latency = pending_samples
-        .iter()
-        .map(|report| report.latency_results.len())
-        .sum::<usize>();
-    sanitize_spooled_samples(&mut pending_samples, unix_timestamp());
-    if (loaded_len != pending_samples.len()
-        || loaded_latency
-            != pending_samples
-                .iter()
-                .map(|report| report.latency_results.len())
-                .sum::<usize>())
-        && let Err(error) = rewrite_pending_spool(&spool_path, &pending_samples)
-    {
-        eprintln!("pending report spool cleanup failed: {error}");
+    } else {
+        load_pending_spool(&spool_path).unwrap_or_else(|error| {
+            eprintln!("pending report spool ignored: {error}");
+            if fs::metadata(&spool_path)
+                .is_ok_and(|metadata| metadata.len() > MAX_PENDING_SPOOL_BYTES)
+            {
+                let _ = fs::remove_file(&spool_path);
+            }
+            Vec::new()
+        })
+    };
+    if !print_only {
+        let loaded_len = pending_samples.len();
+        let loaded_latency = pending_samples
+            .iter()
+            .map(|report| report.latency_results.len())
+            .sum::<usize>();
+        sanitize_spooled_samples(&mut pending_samples, unix_timestamp());
+        if (loaded_len != pending_samples.len()
+            || loaded_latency
+                != pending_samples
+                    .iter()
+                    .map(|report| report.latency_results.len())
+                    .sum::<usize>())
+            && let Err(error) = rewrite_pending_spool(&spool_path, &pending_samples)
+        {
+            eprintln!("pending report spool cleanup failed: {error}");
+        }
     }
     let mut last_emitted_timestamp = pending_samples
         .iter()
@@ -837,8 +871,26 @@ fn run(options: &CliOptions, once: bool, print_only: bool) -> Result<()> {
         if let Some(live) = &live {
             let rejected: HashSet<_> = live.take_rejected().into_iter().collect();
             if !rejected.is_empty() {
+                if once_target_timestamp.is_some_and(|target| rejected.contains(&target)) {
+                    return Err("telemetry sample was rejected by the server".into());
+                }
                 pending_samples.retain(|report| !rejected.contains(&report.timestamp));
                 rejected_spool_dirty = true;
+                // If the host clock jumped backward after emitting a future
+                // timestamp, reset the monotonic watermark so new samples are not
+                // latched permanently in the future.
+                let corrected_now =
+                    corrected_timestamp(unix_timestamp(), shared_clock_offset(&clock));
+                if rejected
+                    .iter()
+                    .any(|timestamp| *timestamp > corrected_now.saturating_add(250))
+                {
+                    last_emitted_timestamp = pending_samples
+                        .iter()
+                        .map(|report| report.timestamp)
+                        .max()
+                        .unwrap_or(live.persisted_through());
+                }
             }
             if rejected_spool_dirty && Instant::now() >= next_rejected_spool_retry {
                 next_rejected_spool_retry = Instant::now() + Duration::from_secs(30);
@@ -903,8 +955,10 @@ fn run(options: &CliOptions, once: bool, print_only: bool) -> Result<()> {
                 }
             }
         }
-        pending_results.extend(latency_executor.drain());
-        latency_executor.schedule(&config.latency_tasks, &mut next_latency, Instant::now());
+        if let Some(executor) = latency_executor.as_mut() {
+            pending_results.extend(executor.drain());
+            executor.schedule(&config.latency_tasks, &mut next_latency, Instant::now());
+        }
 
         if Instant::now() >= next_collect && (!once || once_target_timestamp.is_none()) {
             let offset_ms = shared_clock_offset(&clock);
@@ -978,7 +1032,6 @@ fn run(options: &CliOptions, once: bool, print_only: bool) -> Result<()> {
             if pending_samples.len() > LIVE_QUEUE_CAPACITY {
                 let overflow = pending_samples.len() - LIVE_QUEUE_CAPACITY;
                 pending_samples.drain(..overflow);
-                stats.live_queue_dropped(overflow);
             }
             if before_prune != pending_samples.len()
                 || latency_before_prune

@@ -107,6 +107,26 @@ pub(crate) fn download_agent(
     expected_version: &str,
     expected_sha256: &str,
 ) -> Result<()> {
+    download_agent_with_timeouts(
+        agent,
+        url,
+        destination,
+        expected_version,
+        expected_sha256,
+        AGENT_DOWNLOAD_HANDSHAKE_TIMEOUT,
+        AGENT_DOWNLOAD_TIMEOUT,
+    )
+}
+
+pub(crate) fn download_agent_with_timeouts(
+    agent: &ureq::Agent,
+    url: &str,
+    destination: &Path,
+    expected_version: &str,
+    expected_sha256: &str,
+    handshake_timeout: Duration,
+    download_timeout: Duration,
+) -> Result<()> {
     let response = agent
         .get(url)
         // The agent-wide 20s budget is sized for the small release metadata
@@ -118,59 +138,63 @@ pub(crate) fn download_agent(
         // smallest applicable deadline and the inherited one would otherwise
         // cut the transfer off at 20s no matter what recv_body says.
         .config()
-        .timeout_global(Some(AGENT_DOWNLOAD_TIMEOUT))
-        .timeout_connect(Some(AGENT_DOWNLOAD_HANDSHAKE_TIMEOUT))
-        .timeout_recv_response(Some(AGENT_DOWNLOAD_HANDSHAKE_TIMEOUT))
-        .timeout_recv_body(Some(AGENT_DOWNLOAD_TIMEOUT))
+        .timeout_global(Some(download_timeout))
+        .timeout_connect(Some(handshake_timeout))
+        .timeout_recv_response(Some(handshake_timeout))
+        .timeout_recv_body(Some(download_timeout))
         .build()
         .call()
         .map_err(|error| format!("download from {url} failed: {error}"))?;
     let response = response.into_body().into_reader();
-    let mut file = fs::File::create(destination)?;
-    let copied = io::copy(&mut response.take(MAX_AGENT_BINARY_BYTES + 1), &mut file)?;
-    file.flush()?;
-    drop(file);
-    if copied > MAX_AGENT_BINARY_BYTES {
-        let _ = fs::remove_file(destination);
-        return Err(format!("download from {url} exceeded {MAX_AGENT_BINARY_BYTES} bytes").into());
-    }
-    if !executable_format_valid(destination) {
-        let _ = fs::remove_file(destination);
-        return Err(format!("download from {url} is not an executable for this system").into());
-    }
-    let actual_sha256 = sha256_file(destination)?;
-    if actual_sha256 != expected_sha256 {
-        let _ = fs::remove_file(destination);
-        return Err(format!(
-            "download from {url} is corrupted: sha256 {actual_sha256}, expected {expected_sha256}"
-        )
-        .into());
-    }
-    #[cfg(unix)]
-    fs::set_permissions(destination, fs::Permissions::from_mode(0o755))?;
+    let result = (|| -> Result<()> {
+        let mut file = fs::File::create(destination)?;
+        let copied = io::copy(&mut response.take(MAX_AGENT_BINARY_BYTES + 1), &mut file)?;
+        file.flush()?;
+        file.sync_all()?;
+        drop(file);
+        if copied > MAX_AGENT_BINARY_BYTES {
+            return Err(
+                format!("download from {url} exceeded {MAX_AGENT_BINARY_BYTES} bytes").into(),
+            );
+        }
+        if !executable_format_valid(destination) {
+            return Err(format!("download from {url} is not an executable for this system").into());
+        }
+        let actual_sha256 = sha256_file(destination)?;
+        if actual_sha256 != expected_sha256 {
+            return Err(format!(
+                "download from {url} is corrupted: sha256 {actual_sha256}, expected {expected_sha256}"
+            )
+            .into());
+        }
+        #[cfg(unix)]
+        fs::set_permissions(destination, fs::Permissions::from_mode(0o755))?;
 
-    let downloaded_version = Command::new(destination)
-        .arg("--version")
-        .output()
-        .ok()
-        .filter(|output| output.status.success())
-        .and_then(|output| {
-            String::from_utf8_lossy(&output.stdout)
-                .split_whitespace()
-                .next_back()
-                .map(str::to_string)
-        });
-    let valid = downloaded_version.as_deref().map(normalized_version)
-        == Some(normalized_version(expected_version));
-    if !valid {
+        let mut version_cmd = Command::new(destination);
+        version_cmd.arg("--version");
+        let downloaded_version = output_with_timeout(version_cmd, Duration::from_secs(10))
+            .filter(|output| output.status.success())
+            .and_then(|output| {
+                String::from_utf8_lossy(&output.stdout)
+                    .split_whitespace()
+                    .next_back()
+                    .map(str::to_string)
+            });
+        let valid = downloaded_version.as_deref().map(normalized_version)
+            == Some(normalized_version(expected_version));
+        if !valid {
+            return Err(format!(
+                "download from {url} reports version {}, expected {expected_version}",
+                downloaded_version.as_deref().unwrap_or("unknown")
+            )
+            .into());
+        }
+        Ok(())
+    })();
+    if result.is_err() {
         let _ = fs::remove_file(destination);
-        return Err(format!(
-            "download from {url} reports version {}, expected {expected_version}",
-            downloaded_version.as_deref().unwrap_or("unknown")
-        )
-        .into());
     }
-    Ok(())
+    result
 }
 
 /// Prefixes a GitHub URL with the configured mirror. Everything the Agent
@@ -251,14 +275,36 @@ pub(crate) fn update(agent: &ureq::Agent, mirror: &str) -> Result<bool> {
         let script = concat!(
             "$ErrorActionPreference='Stop'; ",
             "$targetPid=[int]$env:NODEFLARE_UPDATE_PID; ",
-            "Wait-Process -Id $targetPid; ",
-            "Move-Item -LiteralPath $env:NODEFLARE_UPDATE_NEW ",
-            "-Destination $env:NODEFLARE_UPDATE_CURRENT -Force; ",
-            "try { Start-ScheduledTask -TaskName 'nodeflare-agent' -ErrorAction Stop } ",
-            "catch { $restartArgs=@($env:NODEFLARE_UPDATE_ARGS | ConvertFrom-Json); ",
+            "Wait-Process -Id $targetPid -ErrorAction SilentlyContinue; ",
+            "$moved=$false; ",
+            "for ($i=0; $i -lt 10; $i++) { ",
+            "try { Move-Item -LiteralPath $env:NODEFLARE_UPDATE_NEW ",
+            "-Destination $env:NODEFLARE_UPDATE_CURRENT -Force; $moved=$true; break } ",
+            "catch { Start-Sleep -Milliseconds 500 } ",
+            "} ",
+            "if (-not $moved) { throw 'failed to replace agent binary' } ",
+            "try { ",
+            "$task=Get-ScheduledTask -TaskName 'nodeflare-agent' -ErrorAction Stop; ",
+            "for ($i=0; $i -lt 20 -and $task.State -eq 'Running'; $i++) { ",
+            "Start-Sleep -Milliseconds 500; ",
+            "$task=Get-ScheduledTask -TaskName 'nodeflare-agent' -ErrorAction Stop ",
+            "} ",
+            "Start-ScheduledTask -TaskName 'nodeflare-agent' -ErrorAction Stop ",
+            "} catch { ",
+            "$restartArgs=@($env:NODEFLARE_UPDATE_ARGS | ConvertFrom-Json); ",
             "Start-Process -FilePath $env:NODEFLARE_UPDATE_CURRENT -ArgumentList $restartArgs }"
         );
-        Command::new("powershell.exe")
+        let powershell = env::var_os("SystemRoot")
+            .map(|root| {
+                PathBuf::from(root)
+                    .join("System32")
+                    .join("WindowsPowerShell")
+                    .join("v1.0")
+                    .join("powershell.exe")
+            })
+            .filter(|path| path.is_file())
+            .unwrap_or_else(|| PathBuf::from("powershell.exe"));
+        Command::new(powershell)
             .args([
                 "-NoLogo",
                 "-NoProfile",

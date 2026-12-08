@@ -53,6 +53,137 @@ pub(crate) fn text(path: impl AsRef<Path>) -> String {
 /// exceeds the pipe buffer is not mistaken for a hang. Without the timeout a
 /// wedged child (a stuck GPU driver, an unresponsive netstat) would block the
 /// sampler thread forever and silently stop telemetry.
+const COMMAND_STDOUT_MAX_BYTES: u64 = 4 * 1024 * 1024;
+const COMMAND_STDOUT_DRAIN_TIMEOUT: Duration = Duration::from_millis(200);
+
+pub(crate) fn u64_to_i64(value: u64) -> i64 {
+    value.min(i64::MAX as u64) as i64
+}
+
+pub(crate) fn per_second(value: u64, elapsed_seconds: f64) -> f64 {
+    value as f64 / elapsed_seconds.max(0.001)
+}
+
+fn truncate_utf8(value: &mut String, max_bytes: usize) {
+    if value.len() <= max_bytes {
+        return;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    value.truncate(end);
+}
+
+fn clamp_metric(value: f64, minimum: f64, maximum: f64) -> f64 {
+    if value.is_finite() {
+        value.clamp(minimum, maximum)
+    } else {
+        minimum
+    }
+}
+
+fn clamp_capacity(used: &mut i64, total: &mut i64) {
+    *total = (*total).max(0);
+    *used = (*used).max(0);
+    if *total > 0 && *used > *total {
+        *used = *total;
+    }
+}
+
+/// Ensures collector output always satisfies `telemetry::valid_report` bounds
+/// so long mount paths, multi-GPU names, or transient `sysinfo` quirks cannot
+/// cause an entire host's telemetry to be silently dropped.
+pub(crate) fn sanitize_report(report: &mut Report) {
+    report.cpu = clamp_metric(report.cpu, 0.0, 100.0);
+    report.load1 = clamp_metric(report.load1, 0.0, 1_000_000.0);
+    report.load5 = clamp_metric(report.load5, 0.0, 1_000_000.0);
+    report.load15 = clamp_metric(report.load15, 0.0, 1_000_000.0);
+    clamp_capacity(&mut report.mem_used, &mut report.mem_total);
+    clamp_capacity(&mut report.swap_used, &mut report.swap_total);
+    clamp_capacity(&mut report.disk_used, &mut report.disk_total);
+    report.net_in = clamp_metric(report.net_in, 0.0, 1.0e18);
+    report.net_out = clamp_metric(report.net_out, 0.0, 1.0e18);
+    report.net_rx_total = report.net_rx_total.max(0);
+    report.net_tx_total = report.net_tx_total.max(0);
+    report.uptime = report.uptime.max(0);
+    report.processes = report.processes.max(0);
+    report.tcp_connections = report.tcp_connections.max(0);
+    report.udp_connections = report.udp_connections.max(0);
+    report.cpu_cores = report.cpu_cores.clamp(0, 1_000_000);
+    report.gpu_usage = clamp_metric(report.gpu_usage, 0.0, 100.0);
+    report.disk_read_bps = clamp_metric(report.disk_read_bps, 0.0, 1.0e18);
+    report.disk_write_bps = clamp_metric(report.disk_write_bps, 0.0, 1.0e18);
+    report.disk_read_iops = clamp_metric(report.disk_read_iops, 0.0, 1.0e12);
+    report.disk_write_iops = clamp_metric(report.disk_write_iops, 0.0, 1.0e12);
+    report.disk_await_ms = clamp_metric(report.disk_await_ms, 0.0, 86_400_000.0);
+    report.disk_utilization = clamp_metric(report.disk_utilization, 0.0, 100.0);
+    truncate_utf8(&mut report.cpu_model, 512);
+    truncate_utf8(&mut report.os, 128);
+    truncate_utf8(&mut report.kernel, 256);
+    truncate_utf8(&mut report.arch, 64);
+    truncate_utf8(&mut report.virtualization, 128);
+    truncate_utf8(&mut report.gpu_model, 512);
+    truncate_utf8(&mut report.agent_version, 64);
+    report.disks.truncate(telemetry::AGENT_REPORT_MAX_DISKS);
+    for disk in &mut report.disks {
+        truncate_utf8(&mut disk.name, 128);
+        truncate_utf8(&mut disk.mount_point, 512);
+        clamp_capacity(&mut disk.used, &mut disk.total);
+        disk.read_bps = clamp_metric(disk.read_bps, 0.0, 1.0e18);
+        disk.write_bps = clamp_metric(disk.write_bps, 0.0, 1.0e18);
+        disk.read_iops = clamp_metric(disk.read_iops, 0.0, 1.0e12);
+        disk.write_iops = clamp_metric(disk.write_iops, 0.0, 1.0e12);
+        disk.await_ms = clamp_metric(disk.await_ms, 0.0, 86_400_000.0);
+        disk.utilization = clamp_metric(disk.utilization, 0.0, 100.0);
+    }
+    report.gpus.truncate(telemetry::AGENT_REPORT_MAX_GPUS);
+    for gpu in &mut report.gpus {
+        truncate_utf8(&mut gpu.model, 512);
+        if let Some(usage) = gpu.usage.as_mut() {
+            *usage = clamp_metric(*usage, 0.0, 100.0);
+        }
+        clamp_capacity(&mut gpu.memory_used, &mut gpu.memory_total);
+    }
+}
+
+/// Deduplicates macOS APFS and FreeBSD ZFS datasets sharing the same storage
+/// container/pool so disk totals are not multiplied across sibling volumes.
+#[cfg(any(target_os = "macos", target_os = "freebsd", test))]
+pub(crate) fn dedupe_non_linux_disks(disks: Vec<(DiskMetric, String)>) -> Vec<DiskMetric> {
+    let mut seen_containers = HashSet::new();
+    let mut result = Vec::with_capacity(disks.len());
+    for (disk, fs_type) in disks {
+        let fs_lower = fs_type.to_ascii_lowercase();
+        if fs_lower == "zfs" {
+            let pool = disk
+                .name
+                .split('/')
+                .next()
+                .filter(|pool| !pool.is_empty())
+                .unwrap_or(disk.name.as_str());
+            if !seen_containers.insert(format!("zfs:{pool}")) {
+                continue;
+            }
+        } else if fs_lower == "apfs" {
+            // macOS mounts `/` and `/System/Volumes/Data` (plus VM/Preboot/Update)
+            // from the same APFS container with identical capacity. Deduplicate
+            // by container capacity + available space and skip system helper volumes.
+            if disk.mount_point.starts_with("/System/Volumes/")
+                && disk.mount_point != "/System/Volumes/Data"
+            {
+                continue;
+            }
+            let free = disk.total.saturating_sub(disk.used);
+            if !seen_containers.insert(format!("apfs:{}:{}", disk.total, free)) {
+                continue;
+            }
+        }
+        result.push(disk);
+    }
+    result
+}
+
 pub(crate) fn output_with_timeout(
     mut process: Command,
     timeout: Duration,
@@ -65,13 +196,18 @@ pub(crate) fn output_with_timeout(
         .stderr(Stdio::null())
         .spawn()
         .ok()?;
-    let reader = child.stdout.take().map(|mut pipe| {
-        thread::spawn(move || {
-            let mut buffer = Vec::new();
-            let _ = pipe.read_to_end(&mut buffer);
-            buffer
-        })
-    });
+    let (tx, rx) = mpsc::sync_channel(1);
+    if let Some(pipe) = child.stdout.take() {
+        let _ = thread::Builder::new()
+            .name("nodeflare-cmd-read".to_string())
+            .spawn(move || {
+                let mut buffer = Vec::new();
+                let _ = pipe.take(COMMAND_STDOUT_MAX_BYTES).read_to_end(&mut buffer);
+                let _ = tx.send(buffer);
+            });
+    } else {
+        let _ = tx.send(Vec::new());
+    }
     let started = Instant::now();
     let status = loop {
         match child.try_wait() {
@@ -87,18 +223,31 @@ pub(crate) fn output_with_timeout(
             }
         }
     };
-    let stdout = reader
-        .and_then(|handle| handle.join().ok())
+    let status = status?;
+    let stdout = rx
+        .recv_timeout(COMMAND_STDOUT_DRAIN_TIMEOUT)
         .unwrap_or_default();
     Some(std::process::Output {
-        status: status?,
+        status,
         stdout,
         stderr: Vec::new(),
     })
 }
 
 pub(crate) fn terminate_process_tree(child: &mut Child) {
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(pid) = i32::try_from(child.id())
+            && pid > 0
+        {
+            // SAFETY: child was spawned in its own process group (`process_group(0)`),
+            // and `pid > 0` targets only that process group without forking `/bin/kill`.
+            unsafe {
+                libc::kill(-pid, libc::SIGKILL);
+            }
+        }
+    }
+    #[cfg(all(unix, not(target_os = "linux")))]
     {
         let group = format!("-{}", child.id());
         let _ = Command::new("kill")
@@ -138,8 +287,10 @@ pub(crate) fn cpu_sample() -> CpuSample {
         .skip(1)
         .filter_map(|value| value.parse::<u64>().ok())
         .collect::<Vec<_>>();
+    // Per Linux proc(5), `user` (0) and `nice` (1) already include `guest` (8)
+    // and `guest_nice` (9); sum only the first 8 columns to avoid double-counting.
     CpuSample {
-        total: values.iter().sum(),
+        total: values.iter().take(8).sum(),
         idle: values.get(3).copied().unwrap_or(0) + values.get(4).copied().unwrap_or(0),
     }
 }
@@ -175,8 +326,28 @@ pub(crate) fn selected_interface(name: &str, filter: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     !lower.contains("loopback")
         && ![
-            "lo", "br", "cni", "docker", "podman", "flannel", "veth", "virbr", "vmbr", "tap",
-            "fwbr", "fwpr",
+            "lo",
+            "br",
+            "cni",
+            "docker",
+            "podman",
+            "flannel",
+            "veth",
+            "virbr",
+            "vmbr",
+            "tap",
+            "fwbr",
+            "fwpr",
+            "tun",
+            "wg",
+            "tailscale",
+            "zt",
+            "utun",
+            "awdl",
+            "llw",
+            "pflog",
+            "enc",
+            "epair",
         ]
         .iter()
         .any(|prefix| lower.starts_with(prefix))
@@ -210,13 +381,24 @@ pub(crate) fn wildcard_match(pattern: &str, value: &str) -> bool {
 
 #[cfg(target_os = "linux")]
 pub(crate) fn disk_device(name: &str) -> bool {
+    let whole_nvme = name.strip_prefix("nvme").is_some_and(|rest| {
+        rest.split_once('n').is_some_and(|(ctrl, ns)| {
+            !ctrl.is_empty()
+                && ctrl.bytes().all(|byte| byte.is_ascii_digit())
+                && !ns.is_empty()
+                && ns.bytes().all(|byte| byte.is_ascii_digit())
+        })
+    });
+    let whole_mmc = name
+        .strip_prefix("mmcblk")
+        .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|byte| byte.is_ascii_digit()));
     ((name.starts_with("sd") || name.starts_with("vd") || name.starts_with("xvd"))
         && name
             .chars()
             .last()
             .is_some_and(|value| value.is_ascii_alphabetic()))
-        || (name.starts_with("nvme") && name.contains('n') && !name.contains('p'))
-        || (name.starts_with("mmcblk") && !name.contains('p'))
+        || whole_nvme
+        || whole_mmc
 }
 
 #[cfg(target_os = "linux")]
@@ -715,8 +897,12 @@ impl Collector {
             .unwrap_or(0.0) as i64;
         let processes = self.slow.processes;
         let disks = self.slow.disks.clone();
-        let disk_used = disks.iter().map(|disk| disk.used).sum();
-        let disk_total = disks.iter().map(|disk| disk.total).sum();
+        let disk_used = disks
+            .iter()
+            .fold(0_i64, |acc, disk| acc.saturating_add(disk.used));
+        let disk_total = disks
+            .iter()
+            .fold(0_i64, |acc, disk| acc.saturating_add(disk.total));
         let tcp_connections = self.slow.tcp_connections;
         let udp_connections = self.slow.udp_connections;
         let read_ops = io_now.read_ops.saturating_sub(io_before.read_ops);
@@ -728,7 +914,7 @@ impl Collector {
             .saturating_add(io_now.write_millis.saturating_sub(io_before.write_millis));
         let elapsed_ms = elapsed * 1000.0;
 
-        Report {
+        let mut report = Report {
             timestamp,
             cpu,
             load1: loads.first().copied().unwrap_or(0.0),
@@ -789,7 +975,9 @@ impl Collector {
             disks,
             gpus: self.basic.gpus.clone(),
             latency_results,
-        }
+        };
+        sanitize_report(&mut report);
+        report
     }
 }
 
@@ -867,20 +1055,30 @@ impl Collector {
         );
         #[cfg(any(target_os = "macos", target_os = "freebsd"))]
         let root = "/".to_string();
-        let mut disks = self
+        let raw_disks = self
             .disks
             .iter()
             .filter(|disk| !disk.is_removable())
             .map(|disk| {
                 let total = disk.total_space();
-                DiskMetric {
-                    name: disk.name().to_string_lossy().to_string(),
-                    mount_point: disk.mount_point().to_string_lossy().to_string(),
-                    used: u64_to_i64(total.saturating_sub(disk.available_space())),
-                    total: u64_to_i64(total),
-                    ..DiskMetric::default()
-                }
+                (
+                    DiskMetric {
+                        name: disk.name().to_string_lossy().to_string(),
+                        mount_point: disk.mount_point().to_string_lossy().to_string(),
+                        used: u64_to_i64(total.saturating_sub(disk.available_space())),
+                        total: u64_to_i64(total),
+                        ..DiskMetric::default()
+                    },
+                    disk.file_system().to_string_lossy().to_string(),
+                )
             })
+            .collect::<Vec<_>>();
+        #[cfg(any(target_os = "macos", target_os = "freebsd"))]
+        let mut disks = dedupe_non_linux_disks(raw_disks);
+        #[cfg(target_os = "windows")]
+        let mut disks = raw_disks
+            .into_iter()
+            .map(|(disk, _)| disk)
             .collect::<Vec<_>>();
         disks.sort_by_key(|disk| (disk.mount_point != root, disk.mount_point.clone()));
         let (tcp_connections, udp_connections) = connection_counts();
@@ -938,7 +1136,7 @@ impl Collector {
         }
         // Windows does not provide a Unix load average.
         let load = System::load_average().unwrap_or_default();
-        Report {
+        let mut report = Report {
             timestamp,
             cpu: self.system.global_cpu_usage() as f64,
             load1: load.one,
@@ -952,8 +1150,12 @@ impl Collector {
             mem_total: u64_to_i64(self.system.total_memory()),
             swap_used: u64_to_i64(self.system.used_swap()),
             swap_total: u64_to_i64(self.system.total_swap()),
-            disk_used: disk_metrics.iter().map(|disk| disk.used).sum(),
-            disk_total: disk_metrics.iter().map(|disk| disk.total).sum(),
+            disk_used: disk_metrics
+                .iter()
+                .fold(0_i64, |acc, disk| acc.saturating_add(disk.used)),
+            disk_total: disk_metrics
+                .iter()
+                .fold(0_i64, |acc, disk| acc.saturating_add(disk.total)),
             net_in: per_second(net_in, elapsed),
             net_out: per_second(net_out, elapsed),
             net_rx_total: u64_to_i64(net_rx_total),
@@ -982,7 +1184,9 @@ impl Collector {
             disks: disk_metrics,
             gpus: self.basic.gpus.clone(),
             latency_results,
-        }
+        };
+        sanitize_report(&mut report);
+        report
     }
 }
 

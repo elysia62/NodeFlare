@@ -1,9 +1,34 @@
 use clap::Parser;
+use std::fs;
+use std::path::PathBuf;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use super::{
+    CLOCK_CALIBRATION_MAX_AGE, CapturedOutput, CliOptions, ClockCalibration, DiskMetric,
+    GithubReleaseAsset, LATEST_RELEASE_API, LatencyResult, LatencyTask, LiveAck,
+    MAX_PENDING_LATENCY_RESULTS, PUBLIC_IP_STALE_AFTER, PublicIpValue, REMOTE_RESULT_OUTPUT_BYTES,
+    REMOTE_STREAM_OUTPUT_BYTES, RemoteExecutor, RemoteTaskJournalEntry, RemoteTaskMessage, Report,
+    TaskResultMessage, UPDATE_CHECK_JITTER_MAX_SECONDS, ack_persist_interval, advance_deadline,
+    clock_offset_from_http_date, corrected_timestamp, dedupe_disks, dedupe_non_linux_disks,
+    download_agent, download_agent_with_timeouts, execute_remote_task_with_timeout,
+    gpu_name_from_uevent, is_public_probe_ip, live_endpoint, live_update_payload, mirrored_url,
+    monotonic_report_timestamp, normalized_version, parse_lspci_gpu_names, parse_pciconf_gpu_names,
+    parse_probe_target, parse_public_ip, parse_system_profiler_gpu_names, ping_latencies,
+    ping_latency, prune_report_samples, release_asset_sha256, release_metadata_url,
+    remote_result_text, sanitize_latency_tasks, sanitize_report, selected_interface,
+    update_check_jitter, valid_endpoint, version_triplet, wildcard_match,
+    write_remote_task_journal,
+};
+
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "freebsd"))]
+use super::connection_counts_from_netstat;
+#[cfg(target_os = "linux")]
+use super::disk_device;
 
 #[test]
 fn invalid_spooled_samples_are_removed_before_replay() {
     let now = 10_000;
-    let good = super::Report {
+    let good = Report {
         timestamp: now,
         cpu: 20.0,
         ..Default::default()
@@ -13,7 +38,7 @@ fn invalid_spooled_samples_are_removed_before_replay() {
     let mut samples = vec![
         bad,
         good,
-        super::Report {
+        Report {
             timestamp: i64::MIN,
             ..Default::default()
         },
@@ -26,30 +51,6 @@ fn invalid_spooled_samples_are_removed_before_replay() {
     super::sanitize_spooled_samples(&mut samples, now - 600);
     assert_eq!(samples.len(), 1);
 }
-use std::fs;
-use std::path::PathBuf;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-
-use super::{
-    CLOCK_CALIBRATION_MAX_AGE, CapturedOutput, CliOptions, ClockCalibration, DiskMetric,
-    GithubReleaseAsset, LATEST_RELEASE_API, LatencyResult, LatencyTask, LiveAck,
-    MAX_PENDING_LATENCY_RESULTS, PUBLIC_IP_STALE_AFTER, PublicIpValue, REMOTE_RESULT_OUTPUT_BYTES,
-    REMOTE_STREAM_OUTPUT_BYTES, RemoteExecutor, RemoteTaskJournalEntry, RemoteTaskMessage, Report,
-    TaskResultMessage, UPDATE_CHECK_JITTER_MAX_SECONDS, ack_persist_interval, advance_deadline,
-    clock_offset_from_http_date, corrected_timestamp, dedupe_disks, download_agent,
-    execute_remote_task_with_timeout, gpu_name_from_uevent, is_public_probe_ip, live_endpoint,
-    live_update_payload, mirrored_url, monotonic_report_timestamp, normalized_version,
-    parse_lspci_gpu_names, parse_pciconf_gpu_names, parse_probe_target, parse_public_ip,
-    parse_system_profiler_gpu_names, ping_latencies, ping_latency, prune_report_samples,
-    release_asset_sha256, release_metadata_url, remote_result_text, sanitize_latency_tasks,
-    selected_interface, update_check_jitter, valid_endpoint, version_triplet, wildcard_match,
-    write_remote_task_journal,
-};
-
-#[cfg(any(target_os = "windows", target_os = "macos", target_os = "freebsd"))]
-use super::connection_counts_from_netstat;
-#[cfg(target_os = "linux")]
-use super::disk_device;
 
 #[test]
 // tungstenite's handshake callback requires its unboxed HTTP ErrorResponse.
@@ -272,8 +273,94 @@ fn parses_platform_gpu_names() {
 fn selects_whole_disk_devices() {
     assert!(disk_device("sda"));
     assert!(disk_device("nvme0n1"));
+    assert!(disk_device("mmcblk0"));
     assert!(!disk_device("sda1"));
     assert!(!disk_device("nvme0n1p1"));
+    assert!(!disk_device("nvme0c0n1"));
+    assert!(!disk_device("mmcblk0p1"));
+    assert!(!disk_device("mmcblk0boot0"));
+}
+
+#[test]
+fn dedupes_apfs_and_zfs_containers_and_sanitizes_report_limits() {
+    let apfs = dedupe_non_linux_disks(vec![
+        (
+            DiskMetric {
+                name: "/dev/disk3s1s1".into(),
+                mount_point: "/".into(),
+                used: 100,
+                total: 500,
+                ..Default::default()
+            },
+            "apfs".into(),
+        ),
+        (
+            DiskMetric {
+                name: "/dev/disk3s5".into(),
+                mount_point: "/System/Volumes/Data".into(),
+                used: 100,
+                total: 500,
+                ..Default::default()
+            },
+            "apfs".into(),
+        ),
+        (
+            DiskMetric {
+                name: "/dev/disk3s2".into(),
+                mount_point: "/System/Volumes/Preboot".into(),
+                used: 10,
+                total: 500,
+                ..Default::default()
+            },
+            "apfs".into(),
+        ),
+    ]);
+    assert_eq!(apfs.len(), 1);
+
+    let zfs = dedupe_non_linux_disks(vec![
+        (
+            DiskMetric {
+                name: "zroot/ROOT/default".into(),
+                mount_point: "/".into(),
+                used: 100,
+                total: 1000,
+                ..Default::default()
+            },
+            "zfs".into(),
+        ),
+        (
+            DiskMetric {
+                name: "zroot/usr/home".into(),
+                mount_point: "/usr/home".into(),
+                used: 50,
+                total: 1000,
+                ..Default::default()
+            },
+            "zfs".into(),
+        ),
+    ]);
+    assert_eq!(zfs.len(), 1);
+
+    let mut report = Report {
+        timestamp: 1000,
+        cpu: f64::NAN,
+        mem_used: 200,
+        mem_total: 100,
+        gpu_model: "A".repeat(700),
+        disks: vec![
+            DiskMetric {
+                name: "d".repeat(200),
+                mount_point: "/".repeat(600),
+                used: 500,
+                total: 400,
+                ..Default::default()
+            };
+            140
+        ],
+        ..Default::default()
+    };
+    sanitize_report(&mut report);
+    assert!(nodeflare_telemetry::valid_report(&report, 1000));
 }
 
 #[test]
@@ -1132,6 +1219,22 @@ fn accepts_only_public_probe_addresses() {
 fn parses_ping_latency() {
     assert_eq!(ping_latency("64 bytes time=12.34 ms"), Some(12.34));
     assert_eq!(ping_latency("64 bytes time<1 ms"), Some(0.5));
+    assert_eq!(
+        ping_latency("来自 1.1.1.1 的回复: 字节=32 时间=12ms TTL=57"),
+        Some(12.0)
+    );
+    assert_eq!(
+        ping_latency("来自 1.1.1.1 的回复: 字节=32 时间<1ms TTL=57"),
+        Some(0.5)
+    );
+    assert_eq!(
+        ping_latency("Antwort von 1.1.1.1: Bytes=32 Zeit=9ms TTL=57"),
+        Some(9.0)
+    );
+    assert_eq!(
+        ping_latency("    最短 = 12ms，最长 = 14ms，平均 = 13ms"),
+        None
+    );
     assert_eq!(ping_latency("unreachable"), None);
     assert_eq!(
         ping_latencies("reply time=12.34 ms\nrequest timeout\nreply time=8.5 ms"),
@@ -1317,33 +1420,38 @@ fn stalled_handshakes_still_fail_fast() {
     let server = std::thread::spawn(move || {
         // Accept and hold the connection open without sending response headers.
         let (stream, _) = listener.accept().unwrap();
-        std::thread::sleep(Duration::from_secs(30));
+        std::thread::sleep(Duration::from_secs(2));
         drop(stream);
     });
 
     let client: ureq::Agent = ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(20)))
+        .timeout_global(Some(Duration::from_secs(5)))
         .build()
         .into();
 
     let destination = download_probe_path("stalled");
     let started = Instant::now();
-    let error = download_agent(&client, &url, &destination, "1.2.3", &"0".repeat(64))
-        .unwrap_err()
-        .to_string();
+    let error = download_agent_with_timeouts(
+        &client,
+        &url,
+        &destination,
+        "1.2.3",
+        &"0".repeat(64),
+        Duration::from_millis(250),
+        Duration::from_secs(5),
+    )
+    .unwrap_err()
+    .to_string();
     let elapsed = started.elapsed();
 
     assert!(error.contains("failed"), "{error}");
-    // The handshake budget is 20s, well below the 180s body allowance. If the
-    // phases were not bounded separately this would wait for the larger budget.
     assert!(
         error.contains("receive response") || error.contains("connect"),
         "expected a handshake timeout, got: {error}"
     );
     assert!(
-        elapsed < Duration::from_secs(30),
-        "stalled handshake took {elapsed:?}, expected the 20s handshake budget"
+        elapsed < Duration::from_secs(2),
+        "stalled handshake took {elapsed:?}, expected the shorter handshake budget"
     );
-    // The server thread is still sleeping; detach it so the test does not wait.
     drop(server);
 }

@@ -267,11 +267,3 @@ pub(crate) fn average_gpu_usage(gpus: &[GpuMetric]) -> f64 {
         usages.iter().sum::<f64>() / usages.len() as f64
     }
 }
-
-pub(crate) fn u64_to_i64(value: u64) -> i64 {
-    value.min(i64::MAX as u64) as i64
-}
-
-pub(crate) fn per_second(value: u64, elapsed_seconds: f64) -> f64 {
-    value as f64 / elapsed_seconds.max(0.001)
-}
