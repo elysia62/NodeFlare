@@ -4,17 +4,17 @@ import { spawn, spawnSync } from 'node:child_process';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { createServer } from 'node:net';
+import { createServer, type AddressInfo } from 'node:net';
 import { pbkdf2Sync } from 'node:crypto';
 import { chromium } from 'playwright';
-import { testRestoreUpload } from './database-upload-test.mjs';
-import { testTrafficCalibration } from './traffic-calibration-test.mjs';
+import { testRestoreUpload } from './database-upload-test.mts';
+import { testTrafficCalibration } from './traffic-calibration-test.mts';
 
 const root = resolve(import.meta.dirname, '..');
 const directory = await mkdtemp(join(tmpdir(), 'nodeflare-theme-sandbox-'));
 const listener = createServer();
-await new Promise(resolve => listener.listen(0, '127.0.0.1', resolve));
-const port = listener.address().port;
+await new Promise<void>(resolve => listener.listen(0, '127.0.0.1', resolve));
+const port = (listener.address() as AddressInfo).port;
 await new Promise(resolve => listener.close(resolve));
 const origin = `http://127.0.0.1:${port}`;
 const config = join(directory, 'config.toml');
@@ -44,7 +44,7 @@ try {
   assert.equal(login.status, 200);
   const cookie = login.headers.get('set-cookie').split(';')[0];
   await testRestoreUpload(origin, cookie, derived);
-  const request = async (path, options = {}) => {
+  const request = async (path: string, options: RequestInit = {}) => {
     const response = await fetch(origin + path, { ...options, headers: { Cookie: cookie, ...options.headers } });
     assert(response.ok, `${path}: ${response.status} ${await response.clone().text()}`);
     return response;

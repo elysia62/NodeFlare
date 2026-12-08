@@ -1,3 +1,4 @@
+import type { AddressInfo, Socket } from "node:net";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
@@ -14,7 +15,7 @@ import { gunzipSync } from "node:zlib";
 const binary = resolve(process.env.MONITOR_AGENT_BINARY ?? "agent/target/debug/nodeflare-agent");
 const directory = mkdtempSync(join(tmpdir(), "nodeflare-agent-runtime-"));
 const agents = [];
-const sockets = new Set();
+const sockets = new Set<Socket>();
 const releaseRequests = [];
 const agentProtocolHeaders = {
   "x-nodeflare-agent-protocol": "1",
@@ -41,8 +42,8 @@ async function waitUntil(predicate, timeout, message) {
   }
 }
 
-function startAgent(port, token, name, extraEnv = {}, extraArgs = []) {
-  const proxyUrl = `http://127.0.0.1:${proxy.address().port}`;
+function startAgent(port: number, token: string, name: string, extraEnv: NodeJS.ProcessEnv = {}, extraArgs: string[] = []) {
+  const proxyUrl = `http://127.0.0.1:${(proxy.address() as AddressInfo).port}`;
   const child = spawn(binary, ["-e", `http://127.0.0.1:${port}`, "-t", token, ...extraArgs], {
     env: {
       ...process.env,
@@ -134,7 +135,7 @@ try {
     }
   }
   assert(token, "Unable to create deterministic update jitter");
-  const updating = startAgent(upgradeServer.address().port, token, "update");
+  const updating = startAgent((upgradeServer.address() as AddressInfo).port, token, "update");
   await waitUntil(() => releaseRequests.length > 0, 22_000, "Automatic update was starved by sampling");
   assert(samples > 0, "Update check must follow acknowledged samples");
   assert(redirected, "Same-origin WebSocket redirects must remain supported");
@@ -163,7 +164,7 @@ try {
     });
   };
   websocketServer.on("connection", trackTelemetry);
-  const telemetryEnv = {};
+  const telemetryEnv: NodeJS.ProcessEnv = {};
   if (process.platform === "linux") {
     const tools = join(directory, "slow-gpu");
     mkdirSync(tools);
@@ -179,7 +180,7 @@ setTimeout(() => process.stdout.write("10, Runtime test GPU, 256, 1024\\n"), wai
 `, { mode: 0o755 });
     telemetryEnv.PATH = `${tools}${delimiter}${process.env.PATH ?? ""}`;
   }
-  const telemetry = startAgent(upgradeServer.address().port, "runtime-telemetry", "telemetry", telemetryEnv);
+  const telemetry = startAgent((upgradeServer.address() as AddressInfo).port, "runtime-telemetry", "telemetry", telemetryEnv);
   await waitUntil(() => telemetryConnections.length >= 2 && telemetryConnections[1].commits >= 2,
     40_000, "Telemetry reconnect or commit did not complete");
   await stopAgent(telemetry);
@@ -222,7 +223,7 @@ setTimeout(() => process.stdout.write("10, Runtime test GPU, 256, 1024\\n"), wai
       }));
     }
   });
-  const remote = startAgent(upgradeServer.address().port, "runtime-remote", "remote");
+  const remote = startAgent((upgradeServer.address() as AddressInfo).port, "runtime-remote", "remote");
   await waitUntil(() => remoteResult, 15_000, "Remote command result was lost after disconnect");
   assert(received, "The Agent must acknowledge receipt before disconnecting");
   assert(remoteConnections >= 2, "The Agent must reconnect without receiving the command again");
@@ -272,7 +273,7 @@ setTimeout(() => process.stdout.write("10, Runtime test GPU, 256, 1024\\n"), wai
       }
     });
   });
-  const disabled = startAgent(upgradeServer.address().port, "runtime-remote-disabled", "disabled", {}, ["--disable-remote"]);
+  const disabled = startAgent((upgradeServer.address() as AddressInfo).port, "runtime-remote-disabled", "disabled", {}, ["--disable-remote"]);
   await waitUntil(() => deniedResult && disabledSamples > 0, 15_000, "Disabled Agent must reject commands and continue reporting");
   assert.equal(deniedResult.status, "failed");
   assert.match(deniedResult.result, /本地配置已关闭/);
@@ -315,7 +316,7 @@ setTimeout(() => process.stdout.write("10, Runtime test GPU, 256, 1024\\n"), wai
       }));
     });
   });
-  const rejecting = startAgent(upgradeServer.address().port, "runtime-rejected", "rejected");
+  const rejecting = startAgent((upgradeServer.address() as AddressInfo).port, "runtime-rejected", "rejected");
   await waitUntil(() => {
     if (!rejectedSent || !existsSync(spool)) return false;
     try {
@@ -325,7 +326,7 @@ setTimeout(() => process.stdout.write("10, Runtime test GPU, 256, 1024\\n"), wai
   }, 15_000, "The rejected sample was not removed from disk, or a valid unacknowledged neighbor was lost");
   await stopAgent(rejecting);
   restarted = true;
-  const replaying = startAgent(upgradeServer.address().port, "runtime-rejected", "rejected");
+  const replaying = startAgent((upgradeServer.address() as AddressInfo).port, "runtime-rejected", "rejected");
   await waitUntil(() => replayed.includes(retainedAt), 15_000, "Restart must replay valid unacknowledged samples");
   assert(!replayed.includes(rejectedAt), "Restart must not replay a rejected sample from the spool");
   await stopAgent(replaying);
@@ -342,7 +343,7 @@ setTimeout(() => process.stdout.write("10, Runtime test GPU, 256, 1024\\n"), wai
   });
   stalledServer.listen(0, "127.0.0.1");
   await once(stalledServer, "listening");
-  const stalled = startAgent(stalledServer.address().port, "runtime-stalled-handshake", "stalled");
+  const stalled = startAgent((stalledServer.address() as AddressInfo).port, "runtime-stalled-handshake", "stalled");
   await waitUntil(() => connections >= 2, 20_000, "Stalled WebSocket handshake did not reconnect");
   assert(handshakeReceived, "The test must reach the WebSocket handshake");
   assert(stalled.stderr.includes("live connection failed"), "Handshake failure must be visible");

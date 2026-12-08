@@ -338,7 +338,7 @@ mod tests {
     #[tokio::test]
     async fn sends_custom_json_checks_bark_codes_and_never_follows_redirects() {
         // Tests do not run main(), which installs the process-wide TLS provider.
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        crate::install_tls_provider();
         let received = Arc::new(Mutex::new(Vec::new()));
         let captured = received.clone();
         let redirected = Arc::new(AtomicUsize::new(0));

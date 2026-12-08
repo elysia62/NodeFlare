@@ -1,4 +1,4 @@
-import WebSocket from "ws";
+import WebSocket, { type RawData } from "ws";
 import assert from "node:assert/strict";
 import { once } from "node:events";
 import { gzipSync, gunzipSync } from "node:zlib";
@@ -128,8 +128,8 @@ function socketHeaders(path, token, headers = {}, includeAgentProtocol = true) {
   };
 }
 
-function openSocket(path, token, headers = {}, observeMessage) {
-  return new Promise((resolve, reject) => {
+function openSocket(path: string, token: string, headers: Record<string, string> = {}, observeMessage?: (data: RawData, binary: boolean) => void) {
+  return new Promise<WebSocket>((resolve, reject) => {
     let serverProtocol;
     const socket = new WebSocket(websocketUrl(path), {
       headers: socketHeaders(path, token, headers),
@@ -163,7 +163,7 @@ function openSocket(path, token, headers = {}, observeMessage) {
 }
 
 function expectSocketStatus(path, token, statusCode, headers = {}, includeAgentProtocol = true) {
-  return new Promise((resolve, reject) => {
+  return new Promise<void>((resolve, reject) => {
     const socket = new WebSocket(websocketUrl(path), {
       headers: socketHeaders(path, token, headers, includeAgentProtocol),
     });
@@ -194,7 +194,7 @@ function expectSocketStatus(path, token, statusCode, headers = {}, includeAgentP
 }
 
 function waitForMessage(socket, expected) {
-  return new Promise((resolve, reject) => {
+  return new Promise<void>((resolve, reject) => {
     const timer = setTimeout(() => reject(new Error(`WebSocket did not receive ${expected}`)), 5_000);
     socket.once("message", (data) => {
       clearTimeout(timer);
@@ -209,8 +209,8 @@ function waitForMessage(socket, expected) {
   });
 }
 
-function waitForJsonMessage(socket, expected, predicate) {
-  return new Promise((resolve, reject) => {
+function waitForJsonMessage(socket: WebSocket, expected: string, predicate: (message: any) => boolean) {
+  return new Promise<any>((resolve, reject) => {
     const cleanup = () => {
       clearTimeout(timer);
       socket.off("message", onMessage);
@@ -248,7 +248,7 @@ function waitForJsonMessage(socket, expected, predicate) {
 }
 
 function closeSocket(socket) {
-  return new Promise((resolve, reject) => {
+  return new Promise<void>((resolve, reject) => {
     if (socket.readyState === WebSocket.CLOSED) {
       resolve();
       return;
@@ -278,7 +278,7 @@ function closeSocket(socket) {
 }
 
 function waitForSocketClose(socket, expected, timeoutMs = 5_000) {
-  return new Promise((resolve, reject) => {
+  return new Promise<void>((resolve, reject) => {
     const cleanup = () => {
       clearTimeout(timer);
       socket.off("close", onClose);

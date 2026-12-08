@@ -26,6 +26,7 @@ step() {
 step "lint（前端）" bun run lint:frontend
 step "类型检查（前端）" bun run --cwd frontend tsc -b
 step "测试（前端）" bun test --cwd frontend
+step "检查 TypeScript 脚本和主题资源" bun run check:typescript
 step "类型检查（E2E）" bun run test:e2e:types
 step "构建（前端）" bun run build:frontend
 
@@ -64,7 +65,7 @@ else
   printf '\n▶ 测试（PostgreSQL）\n  已跳过：设置 NODEFLARE_TEST_POSTGRES_URL 后重跑\n'
 fi
 
-printf '\n▶ 服务集成测试\n  未运行：本命令不启动测试服务；发版前还需运行 scripts/smoke-test.sh（SQLite/PostgreSQL）和 scripts/agent-runtime-test.mjs\n'
+printf '\n▶ 服务集成测试\n  未运行：本命令不启动测试服务；发版前还需运行 scripts/smoke-test.sh（SQLite/PostgreSQL）和 scripts/agent-runtime-test.mts\n'
 
 printf '\n%s\n' "────────────────────────────────────────"
 if [ "$failures" -eq 0 ]; then

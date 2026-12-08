@@ -75,8 +75,10 @@ parent.postMessage({
 | `ws-send` | `id`、`data: 'ping'` | 由连接返回数据事件 |
 | `ws-close` | `id` | 关闭事件 |
 
-响应额外带 `nodeflare: 'theme-reply'`；主题必须验证发送者为 `parent` 且来源为宿主 origin。API 与限制实现在 [宿主桥接](../frontend/src/themeBridge.ts)、[主题适配器](../backend/src/theme-client.js) 和 [主题路由](../backend/src/routes/site.rs)。
+响应额外带 `nodeflare: 'theme-reply'`；主题必须验证发送者为 `parent` 且来源为宿主 origin。API 与限制实现在 [宿主桥接](../frontend/src/themeBridge.ts)、[主题适配器](../backend/src/theme-client.ts) 和 [主题路由](../backend/src/routes/site.rs)。
 
 ## 验证
 
 先构建前后端，再运行 `bun run test:themes`。测试使用临时 SQLite 和浏览器，覆盖详情深链接、普通链接、路由 API、前进后退、预览、私有看板和管理权限隔离。
+
+修改主题适配器后，运行 `bun run build:theme-client` 更新 Rust 服务内嵌的浏览器资源。

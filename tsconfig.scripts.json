@@ -1,0 +1,8 @@
+{
+  "extends": "./tsconfig.e2e.json",
+  "compilerOptions": {
+    "strict": false,
+    "allowImportingTsExtensions": true
+  },
+  "include": ["scripts/**/*.mts"]
+}

@@ -103,14 +103,16 @@ jobs:
           bun-version: 1.4.5
       - name: Install dependencies
         run: bun install --frozen-lockfile
-      - name: Typecheck frontend
-        run: bun run --cwd frontend tsc -b
+      - name: Check TypeScript scripts and browser asset
+        run: bun run check:typescript
       - name: Lint frontend hooks and correctness
         run: bun run lint:frontend
       - name: Test frontend
         run: bun test --cwd frontend
       - name: Build frontend
-        run: bun run build:frontend
+        env:
+          VITE_NODEFLARE_VERSION: ${{ needs.metadata.outputs.version }}
+        run: bun run --cwd frontend build
       - name: Check shell scripts
         run: |
           for script in install.sh agent/agent.sh agent/install-macos.sh agent/install-freebsd.sh scripts/*.sh start.sh dev.sh; do
@@ -152,7 +154,7 @@ jobs:
       - name: Build Agent for smoke test
         run: CARGO_TARGET_DIR=target/agent cargo build --locked --manifest-path agent/Cargo.toml
       - name: Test Agent update and connection recovery
-        run: MONITOR_AGENT_BINARY=target/agent/debug/nodeflare-agent node scripts/agent-runtime-test.mjs
+        run: MONITOR_AGENT_BINARY=target/agent/debug/nodeflare-agent node scripts/agent-runtime-test.mts
       - name: Build backend
         run: CARGO_TARGET_DIR=target/backend cargo build --locked --manifest-path backend/Cargo.toml
       - name: Install browser for theme isolation tests
@@ -690,8 +692,6 @@ jobs:
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
           bun-version: 1.4.5
-      - name: Install dependencies
-        run: bun install --frozen-lockfile
       - name: Build public and admin frontends
         run: bun run build:frontend
       - name: Package frontend

@@ -17,6 +17,7 @@ use telemetry::{
     REQUIRED_AGENT_CAPABILITIES,
 };
 use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
 
 const MAX_AGENT_MESSAGE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_TASK_RESULT_BYTES: usize = 1024 * 1024;
@@ -143,8 +144,6 @@ async fn run(
     token: String,
     remote_control: bool,
 ) {
-    use std::sync::atomic::{AtomicBool, Ordering};
-
     let connection_id = uuid::Uuid::new_v4().to_string();
     let (mut websocket_tx, mut websocket_rx) = socket.split();
     let Ok(activity) = state.database_activity.write() else {
@@ -152,8 +151,7 @@ async fn run(
         return;
     };
     let (outbound_tx, mut outbound_rx) = mpsc::channel::<AgentCommand>(256);
-    let replaced = Arc::new(AtomicBool::new(false));
-    let close = Arc::new(tokio::sync::Notify::new());
+    let close = CancellationToken::new();
     // Identity fields (cpu_model, os, kernel, …) are sent only when they change,
     // so each connection keeps the last set seen and re-applies it to every
     // sample. The Agent replays them after a reconnect too.
@@ -191,8 +189,7 @@ async fn run(
             AgentConnection {
                 connection_id: connection_id.clone(),
                 remote_control,
-                replaced: Arc::clone(&replaced),
-                close: Arc::clone(&close),
+                close: close.clone(),
                 sender: outbound_tx.clone(),
                 ingest: Arc::clone(&ingest),
             },
@@ -216,42 +213,29 @@ async fn run(
     // not replay an old command; the Agent retries its persisted results itself.
     drop(activity);
 
-    let writer_close = Arc::clone(&close);
+    let writer_close = close.clone();
     let writer = tokio::spawn(async move {
-        loop {
-            tokio::select! {
-                biased;
-                () = writer_close.notified() => {
-                    let _ = websocket_tx.send(Message::Close(None)).await;
-                    break;
-                }
-                command = outbound_rx.recv() => match command {
-                    Some(AgentCommand::Text(text)) => {
-                        if websocket_tx.send(Message::Text(text.into())).await.is_err() {
-                            break;
-                        }
-                    }
-                    Some(AgentCommand::Ping(payload)) => {
-                        if websocket_tx.send(Message::Ping(payload.into())).await.is_err() {
-                            break;
-                        }
-                    }
-                    Some(AgentCommand::Pong(payload)) => {
-                        if websocket_tx
-                            .send(Message::Pong(payload.into()))
-                            .await
-                            .is_err()
-                        {
-                            break;
-                        }
-                    }
-                    Some(AgentCommand::Close) | None => {
-                        let _ = websocket_tx.send(Message::Close(None)).await;
+        tokio::select! {
+            biased;
+            () = writer_close.cancelled() => {}
+            () = async {
+                while let Some(command) = outbound_rx.recv().await {
+                    let message = match command {
+                        AgentCommand::Text(text) => Message::Text(text.into()),
+                        AgentCommand::Ping(payload) => Message::Ping(payload.into()),
+                        AgentCommand::Pong(payload) => Message::Pong(payload.into()),
+                    };
+                    if websocket_tx.send(message).await.is_err() {
                         break;
                     }
                 }
-            }
+            } => {}
         }
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            websocket_tx.send(Message::Close(None)),
+        )
+        .await;
     });
 
     let mut ping_interval = tokio::time::interval(AGENT_PING_INTERVAL);
@@ -260,11 +244,8 @@ async fn run(
     let mut last_activity = tokio::time::Instant::now();
 
     loop {
-        if replaced.load(Ordering::Acquire) {
-            break;
-        }
         let message = tokio::select! {
-            () = close.notified() => break,
+            () = close.cancelled() => break,
             _ = ping_interval.tick() => {
                 if last_activity.elapsed() >= AGENT_IDLE_TIMEOUT {
                     tracing::warn!(server_id = %identity.server_id, "Agent timed out without activity");
@@ -282,7 +263,7 @@ async fn run(
             }
         };
         last_activity = tokio::time::Instant::now();
-        if replaced.load(Ordering::Acquire) {
+        if close.is_cancelled() {
             break;
         }
         match message {
@@ -296,7 +277,7 @@ async fn run(
                     let persist = update.persist;
                     let reports = update.into_reports(&mut info)?;
                     let mut ingest_guard = ingest.lock().await;
-                    if replaced.load(Ordering::Acquire) {
+                    if close.is_cancelled() {
                         return Ok::<_, anyhow::Error>(());
                     }
                     let result = ingest_guard
@@ -376,7 +357,8 @@ async fn run(
             _ => {}
         }
     }
-    writer.abort();
+    close.cancel();
+    let _ = writer.await;
     {
         let _server_guard = server_lock.lock().await;
         let is_current = state
@@ -679,8 +661,7 @@ mod tests {
         let mut connection = AgentConnection {
             connection_id: "test".to_string(),
             remote_control: true,
-            replaced: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            close: Arc::new(tokio::sync::Notify::new()),
+            close: CancellationToken::new(),
             sender,
             ingest: Arc::new(tokio::sync::Mutex::new(super::super::ingest::AgentIngest {
                 identity: AgentIdentity {

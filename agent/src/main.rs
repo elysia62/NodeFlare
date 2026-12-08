@@ -1075,7 +1075,14 @@ fn run(options: &CliOptions, once: bool, print_only: bool) -> Result<()> {
     }
 }
 
+// Ureq and Tungstenite share this provider on every release target.
+#[allow(deprecated)]
+fn install_tls_provider() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+}
+
 fn main() {
+    install_tls_provider();
     let options = CliOptions::parse();
     let result = run(&options, options.once || options.collect, options.collect);
     if let Err(error) = result {

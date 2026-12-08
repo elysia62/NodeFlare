@@ -1,11 +1,12 @@
+import type { BrowserContext } from "playwright";
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import { gzipSync } from 'node:zlib';
 import { expect } from '@playwright/test';
 import WebSocket from 'ws';
 
-// Run only on the isolated service created by theme-sandbox-test.mjs.
-export async function testTrafficCalibration(origin, context, request) {
+// Run only on the isolated service created by theme-sandbox-test.mts.
+export async function testTrafficCalibration(origin: string, context: BrowserContext, request: (path: string, options?: RequestInit) => Promise<Response>) {
   await request('/api/admin/themes/builtin-nodeflare-glass/activate', { method: 'POST' });
   const input = {
     name: 'Traffic calibration', region: 'CN', group_name: '', tags: '', hidden: false,
@@ -95,7 +96,7 @@ export async function testTrafficCalibration(origin, context, request) {
     dialog = await edit();
     await dialog.getByLabel(/^(下行流量当前值|Current download traffic)$/).fill('0');
     await save(dialog);
-    assert.deepEqual(await totals(), [0, 36]);
+    await expect.poll(totals).toEqual([0, 36]);
     await expect(card.locator('[title="累计流量"], [title="Total traffic"]')).toContainText('0 B');
     agent = await openAgent();
     send(agent, [sample(0, 100), sample(1, 110), sample(2, 120), sample(3, 130)], true);

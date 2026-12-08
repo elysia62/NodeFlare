@@ -636,7 +636,7 @@ mod tests {
             Arc, Mutex,
             atomic::{AtomicBool, Ordering},
         };
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        crate::install_tls_provider();
         let received = Arc::new(Mutex::new(Vec::new()));
         let captured = received.clone();
         let fail_discord = Arc::new(AtomicBool::new(true));

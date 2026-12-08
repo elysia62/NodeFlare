@@ -8,8 +8,8 @@
     "frontend"
   ],
   "scripts": {
-    "lint:frontend": "eslint frontend/src",
-    "test:themes": "node scripts/theme-sandbox-test.mjs",
+    "lint:frontend": "bun --bun eslint frontend/src",
+    "test:themes": "node scripts/theme-sandbox-test.mts",
     "dev": "sh dev.sh",
     "dev:frontend": "bun run --cwd frontend dev",
     "start": "sh start.sh",
@@ -22,15 +22,18 @@
     "test:e2e": "playwright test",
     "test:e2e:types": "sh -c 'cd frontend && ./node_modules/.bin/tsc -p ../tsconfig.e2e.json'",
     "test:visual": "playwright test visual",
-    "test:visual:update": "playwright test visual --update-snapshots"
+    "test:visual:update": "playwright test visual --update-snapshots",
+    "build:theme-client": "bun build backend/src/theme-client.ts --target browser --format iife --banner '// Generated from theme-client.ts by bun run build:theme-client.' --outfile backend/src/theme-client.js",
+    "check:typescript": "frontend/node_modules/.bin/tsc -p tsconfig.scripts.json && frontend/node_modules/.bin/tsc --ignoreConfig --strict --target ES2022 --module esnext --skipLibCheck --noEmit backend/src/theme-client.ts && sh scripts/check-theme-client.sh"
   },
   "devDependencies": {
     "@playwright/test": "^1.65.2",
     "@types/node": "^26.6.11",
+    "@types/ws": "^8.18.2",
     "eslint": "^10.16.0",
     "eslint-plugin-react-hooks": "^7.1.1",
     "playwright": "^1.65.2",
-    "typescript-eslint": "^8.74.0",
+    "typescript-eslint": "^8.75.0",
     "ws": "^8.23.1"
   },
   "overrides": {

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { request } from 'node:http';
 
 // The caller supplies a freshly created test service and a test-only session.
-export async function testRestoreUpload(origin, cookie, derived) {
+export async function testRestoreUpload(origin: string, cookie: string, derived: string) {
   const url = `${origin}/api/admin/database/restore?filename=test.zip`;
   const headers = { Cookie: cookie, 'X-NodeFlare-Password': derived, 'Content-Type': 'application/zip' };
   const upload = request(url, { method: 'POST', headers });

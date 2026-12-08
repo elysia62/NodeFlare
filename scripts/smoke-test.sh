@@ -280,7 +280,7 @@ MONITOR_BASE_URL="$MONITOR_BASE_URL" MONITOR_ADMIN_TOKEN="$admin_token" \
   MONITOR_PASSWORD_DERIVED="$password_derived" \
   MONITOR_AGENT_TOKEN="$agent_token" MONITOR_SERVER_ID="$server_id" \
   MONITOR_LATENCY_TASK_ID="$latency_task_id" \
-  node scripts/websocket-smoke.mjs
+  node scripts/websocket-smoke.mts
 step "persisted metrics: admin IP metadata"
 request -H "Authorization: Bearer $admin_token" "$MONITOR_BASE_URL/api/admin/servers" | \
   jq -e --arg id "$server_id" '.servers | any(.id == $id and .last_ip == "8.8.8.8")' >/dev/null
@@ -292,7 +292,7 @@ if ! printf '%s' "$post_report_bootstrap" | jq -e --arg id "$server_id" --arg ta
   exit 1
 fi
 step "persisted metrics: traffic baseline and counter reset"
-# websocket-smoke.mjs starts at 1 GiB RX / 0.5 GiB TX (baseline only),
+# websocket-smoke.mts starts at 1 GiB RX / 0.5 GiB TX (baseline only),
 # observes another 1 GiB / 0.5 GiB, then a reset and 0.5 GiB / 0.25 GiB.
 if ! printf '%s' "$post_report_bootstrap" | jq -e --arg id "$server_id" \
   '.servers | any(.id == $id and .net_rx_total == 1610612736 and .net_tx_total == 805306368)' >/dev/null; then
@@ -314,7 +314,7 @@ step "agent reconfiguration"
 MONITOR_BASE_URL="$MONITOR_BASE_URL" MONITOR_ADMIN_TOKEN="$admin_token" \
   MONITOR_AGENT_TOKEN="$agent_token" MONITOR_SERVER_ID="$server_id" \
   MONITOR_LATENCY_TASK_ID="$latency_task_id" MONITOR_EXPECT_TASK_ASSIGNED=0 \
-  MONITOR_CONFIG_ONLY=1 node scripts/websocket-smoke.mjs
+  MONITOR_CONFIG_ONLY=1 node scripts/websocket-smoke.mts
 
 if [ -n "${MONITOR_AGENT_BINARY:-}" ]; then
   step "real Agent failed-latency and persistence"

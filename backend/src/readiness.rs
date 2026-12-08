@@ -210,7 +210,7 @@ mod tests {
     }
 
     async fn serve(router: Router) -> (SocketAddr, tokio::task::JoinHandle<()>) {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        crate::install_tls_provider();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
@@ -260,7 +260,7 @@ mod tests {
 
     #[tokio::test]
     async fn readiness_does_not_wait_forever_for_an_open_port_without_http() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        crate::install_tls_provider();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         // The OS accepts the connection, but no application answers it.
