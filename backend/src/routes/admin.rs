@@ -782,7 +782,7 @@ pub async fn database_reclaim(State(state): State<Arc<AppState>>) -> Result<Resp
         .map_err(ApiResponse::internal)?;
     let mut database = state.db.stats().await.map_err(ApiResponse::internal)?;
     database.restart_required = state.database_activity.restart_required();
-    let reclaimed_bytes = before.size_bytes.saturating_sub(database.size_bytes);
+    let reclaimed_bytes = before.size_bytes.saturating_sub(database.size_bytes).max(0);
     Ok(Json(serde_json::json!({
         "database": database,
         "reclaimed_bytes": reclaimed_bytes,
