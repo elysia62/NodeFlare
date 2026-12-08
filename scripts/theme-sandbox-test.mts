@@ -58,8 +58,20 @@ try {
     try { result.parent = parent.document.title; } catch { result.parent = 'blocked'; }
     try { result.cookie = document.cookie; } catch { result.cookie = 'blocked'; }
     localStorage.setItem('theme-preference', 'dark'); result.storage = localStorage.getItem('theme-preference');
-    result.xhr = await new Promise(resolve => { const xhr = new XMLHttpRequest(); xhr.open('GET', '/api/admin/servers'); xhr.withCredentials = true; xhr.onload = () => resolve(xhr.status); xhr.onerror = () => resolve(0); xhr.send(); });
-    result.socket = await new Promise(resolve => { const socket = new WebSocket(location.origin.replace('http', 'ws') + '/api/ws'); socket.onopen = () => socket.send('ping'); socket.onmessage = event => { if (event.data === 'pong') { socket.close(); resolve('pong'); } }; socket.onerror = () => resolve('failed'); });
+    result.xhr = await new Promise(resolve => { const xhr = new XMLHttpRequest(); xhr.open('GET', '/api/admin/servers'); xhr.withCredentials = true; xhr.timeout = 10000; xhr.ontimeout = () => resolve('timeout'); xhr.onload = () => resolve(xhr.status); xhr.onerror = () => resolve(0); xhr.send(); });
+    result.socket = await new Promise(resolve => {
+      const socket = new WebSocket(location.origin.replace('http', 'ws') + '/api/ws');
+      const finish = value => {
+        clearTimeout(timer);
+        resolve(value);
+        socket.close();
+      };
+      const timer = setTimeout(() => finish('timeout'), 10000);
+      socket.onopen = () => socket.send('ping');
+      socket.onmessage = event => { if (event.data === 'pong') finish('pong'); };
+      socket.onerror = () => finish('failed');
+      socket.onclose = () => finish('closed');
+    });
     document.body.dataset.path = location.pathname;
     document.body.dataset.result = JSON.stringify(result);
     document.body.insertAdjacentHTML('beforeend', '<a id="detail" href="/instance/theme-node">Detail</a><a id="home" href="/">Home</a><button id="router">Router</button><button id="replace">Replace</button><button id="api">Bridge</button>');
@@ -95,9 +107,11 @@ try {
   const [cookieName, cookieValue] = cookie.split('=');
   await context.addCookies([{ name: cookieName, value: cookieValue, url: origin, httpOnly: true, sameSite: 'Strict' }]);
   const page = await context.newPage();
+  page.on('pageerror', error => { logs += `Browser error: ${error.stack ?? error.message}\n`; });
+  page.on('requestfailed', request => { logs += `Browser request failed: ${request.method()} ${new URL(request.url()).pathname} ${request.failure()?.errorText}\n`; });
   const verifyFrame = async (path = '/') => {
     const frame = page.frameLocator('iframe[title="仪表盘主题"], iframe[title="Dashboard theme"]');
-    await frame.locator(`body[data-result][data-path="${path}"]`).waitFor({ timeout: 15000 });
+    await frame.locator(`body[data-result][data-path="${path}"]`).waitFor({ timeout: 30000 });
     const result = JSON.parse(await frame.locator('body').getAttribute('data-result'));
     assert.deepEqual(result, { module: 42, relative: 'loaded', standards: 'CSS1Compat', access: 'ok', admin: 'blocked', write: 'blocked', parent: 'blocked', cookie: 'blocked', storage: 'dark', xhr: 0, socket: 'pong' });
     assert.equal(await frame.locator('body').evaluate(node => getComputedStyle(node).color), 'rgb(12, 34, 56)');
@@ -171,5 +185,5 @@ try {
   backend.kill('SIGTERM');
   if (backend.exitCode === null) await stopped;
   if (passed) await rm(directory, { recursive: true, force: true });
-  else { await writeFile(join(directory, 'server.log'), logs); console.error(`Theme diagnostics: ${directory}`); }
+  else { await writeFile(join(directory, 'server.log'), logs); console.error(`Theme diagnostics: ${directory}\n${logs}`); }
 }

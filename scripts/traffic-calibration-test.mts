@@ -1,4 +1,4 @@
-import type { BrowserContext } from "playwright";
+import type { BrowserContext, Locator } from "playwright";
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import { gzipSync } from 'node:zlib';
@@ -57,12 +57,19 @@ export async function testTrafficCalibration(origin: string, context: BrowserCon
     await admin.goto(origin + '/admin');
     const edit = async () => {
       await admin.getByRole('button', { name: /^(编辑节点|Edit server)$/ }).click();
-      return admin.getByRole('dialog');
+      const dialog = admin.getByRole('dialog');
+      await expect(dialog.locator('input').first()).toBeFocused();
+      return dialog;
     };
-    const save = async dialog => {
-      const sent = admin.waitForRequest(req => req.method() === 'PATCH' && req.url().endsWith(`/api/admin/servers/${node.id}`));
+    const save = async (dialog: Locator) => {
+      const sent = admin.waitForResponse(response => {
+        const req = response.request();
+        return req.method() === 'PATCH' && req.url().endsWith(`/api/admin/servers/${node.id}`);
+      });
       await dialog.getByRole('button', { name: /^(保存节点|Save server)$/ }).click();
-      const body = (await sent).postDataJSON();
+      const response = await sent;
+      assert(response.ok(), `Save failed: ${response.status()} ${await response.text()}`);
+      const body = response.request().postDataJSON();
       await expect(dialog).toHaveCount(0);
       assert(!Object.hasOwn(body, 'rx_correction') && !Object.hasOwn(body, 'tx_correction'));
       return body;
@@ -95,7 +102,7 @@ export async function testTrafficCalibration(origin: string, context: BrowserCon
 
     dialog = await edit();
     await dialog.getByLabel(/^(下行流量当前值|Current download traffic)$/).fill('0');
-    await save(dialog);
+    assert.equal((await save(dialog)).net_rx_total, 0);
     await expect.poll(totals).toEqual([0, 36]);
     await expect(card.locator('[title="累计流量"], [title="Total traffic"]')).toContainText('0 B');
     agent = await openAgent();
