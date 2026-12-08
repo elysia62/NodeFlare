@@ -4,12 +4,19 @@ type Appearance = "light" | "dark";
 
 export function useStoredAppearance(key: string) {
   const [appearance, setAppearance] = useState<Appearance | null>(() => {
-    const stored = localStorage.getItem(key);
-    return stored === "light" || stored === "dark" ? stored : null;
+    try {
+      const stored = localStorage.getItem(key);
+      return stored === "light" || stored === "dark" ? stored : null;
+    } catch {
+      return null;
+    }
   });
 
   useEffect(() => {
-    if (appearance) localStorage.setItem(key, appearance);
+    if (!appearance) return;
+    try {
+      localStorage.setItem(key, appearance);
+    } catch {}
   }, [appearance, key]);
 
   return [appearance, setAppearance] as const;

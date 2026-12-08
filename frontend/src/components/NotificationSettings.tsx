@@ -1,5 +1,5 @@
 import { Bell, CheckCircle2, RotateCw, Save, Send, Trash2 } from "lucide-react";
-import { type FormEvent, useEffect, useMemo, useState } from "react";
+import { type FormEvent, useEffect, useMemo, useRef, useState } from "react";
 import { api } from "../api";
 import { ui, type UiLocale } from "../locale";
 import { NOTIFICATION_CHANNELS, notificationDraft, notificationUpdates, webhookDraft, webhookReady, type NotificationChannel, type NotificationDraft, type SavedNotificationChannels, type WebhookDraft } from "../notifications";
@@ -31,6 +31,10 @@ export function NotificationSettings({ locale, settings, servers, updateSettings
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
   const [reload, setReload] = useState(0);
+  const notificationEnabledRef = useRef(settings.notification_enabled);
+  useEffect(() => {
+    notificationEnabledRef.current = settings.notification_enabled;
+  }, [settings.notification_enabled]);
   useEffect(() => {
     let active = true;
     setLoading(true);
@@ -39,12 +43,12 @@ export function NotificationSettings({ locale, settings, servers, updateSettings
       if (!active) return;
       const result = { telegram: telegram.telegram, webhooks: webhook.webhooks };
       setSaved(result);
-      setDraft(notificationDraft(result, settings.notification_enabled));
+      setDraft(notificationDraft(result, notificationEnabledRef.current));
     }).catch((reason) => {
       if (active) onError(reason instanceof Error ? reason.message : ui(locale, "读取通知配置失败", "Failed to load notification settings"));
     }).finally(() => { if (active) setLoading(false); });
     return () => { active = false; };
-  }, [locale, onError, reload, settings.notification_enabled]);
+  }, [locale, onError, reload]);
 
   function updateTelegram<K extends keyof NotificationDraft["telegram"]>(key: K, value: NotificationDraft["telegram"][K]) {
     setDraft((current) => ({ ...current, telegram: { ...current.telegram, [key]: value } }));

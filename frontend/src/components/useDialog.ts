@@ -17,7 +17,10 @@ function focusableElements(container: HTMLElement) {
 export function useDialog<T extends HTMLElement>(open: boolean, onClose: () => void) {
   const dialogRef = useRef<T>(null);
   const closeRef = useRef(onClose);
-  closeRef.current = onClose;
+
+  useEffect(() => {
+    closeRef.current = onClose;
+  }, [onClose]);
 
   useEffect(() => {
     if (!open) return;

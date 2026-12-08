@@ -144,8 +144,8 @@ export function formatDate(value: number | null) {
   return value ? new Date(value * 1000).toISOString().slice(0, 10) : "";
 }
 
-export function formatSessionTime(value: number) {
-  return new Date(value * 1000).toLocaleString();
+export function formatSessionTime(value: number, locale?: UiLocale | string) {
+  return new Date(value * 1000).toLocaleString(locale || undefined);
 }
 
 export function describeLoginDevice(userAgent: string, locale: UiLocale | string | undefined) {

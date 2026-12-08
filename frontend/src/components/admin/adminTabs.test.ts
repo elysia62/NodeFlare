@@ -30,8 +30,7 @@ describe("Agent install command builder", () => {
     expect(linux).toContain("-e 'https://panel.example.com'");
     expect(linux).toContain("-t 'secret-token'");
 
-    // PowerShell arguments are single-quoted too; the surrounding
-    // double quotes belong to the download URLs.
+    // PowerShell arguments and download URLs are single-quoted.
     const windows = installCommandFor(install, "windows", "https://panel.example.com");
     expect(windows).toContain("-e 'https://panel.example.com'");
     expect(windows).toContain("-t 'secret-token'");
@@ -81,6 +80,21 @@ describe("Agent install command builder", () => {
     // The shell literal must escape the embedded quote rather than break out.
     expect(installCommandFor(tricky, "linux", "https://panel.example.com"))
       .toContain(`'tok'\\''en'`);
+  });
+
+  test("single-quotes installer script URLs so shell metacharacters in mirrors cannot execute", () => {
+    const trickyMirror = { ...install, agent_mirror: "https://mirror.example.com/$(id);$env:PATH" };
+    for (const [platform, script] of [
+      ["linux", "agent.sh"],
+      ["macos", "install-macos.sh"],
+      ["freebsd", "install-freebsd.sh"],
+      ["windows", "install.ps1"],
+    ] as const) {
+      const command = installCommandFor(trickyMirror, platform, "https://panel.example.com");
+      const expected = `'https://mirror.example.com/$(id);$env:PATH/https://raw.githubusercontent.com/elysia62/NodeFlare/main/agent/${script}'`;
+      expect(command).toContain(expected);
+      expect(command).not.toContain(`-Uri "`);
+    }
   });
 
   test("install commands follow the saved node permission on every platform", () => {

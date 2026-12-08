@@ -176,7 +176,9 @@ export function NodeDetails({ server, liveLatencyResults, status, retentionDays,
   const [loadError, setLoadError] = useState("");
   const [latencyError, setLatencyError] = useState("");
   const latestServerRef = useRef(server);
-  latestServerRef.current = server;
+  useEffect(() => {
+    latestServerRef.current = server;
+  }, [server]);
 
   useEffect(() => {
     setLoadLoading(true);
@@ -187,16 +189,16 @@ export function NodeDetails({ server, liveLatencyResults, status, retentionDays,
       setLoadLoading(false);
       return;
     }
-    let active = true;
-    api.history(server.id, requestHours)
+    const controller = new AbortController();
+    api.history(server.id, requestHours, controller.signal)
       .then((history) => {
-        if (active) setPoints((current) => loadHours === 0
+        if (!controller.signal.aborted) setPoints((current) => loadHours === 0
           ? mergeLoadHistory(history.points, current, historyPointFromServer(latestServerRef.current))
           : history.points);
       })
-      .catch((reason) => { if (active) { setPoints([]); setLoadError(reason instanceof Error ? reason.message : ui(locale, "历史数据加载失败", "Unable to load history")); } })
-      .finally(() => { if (active) setLoadLoading(false); });
-    return () => { active = false; };
+      .catch((reason) => { if (!controller.signal.aborted) { setPoints([]); setLoadError(reason instanceof Error ? reason.message : ui(locale, "历史数据加载失败", "Unable to load history")); } })
+      .finally(() => { if (!controller.signal.aborted) setLoadLoading(false); });
+    return () => { controller.abort(); };
   }, [server.id, loadHours, demo, locale]);
 
   const liveTimestamp = server.timestamp;
@@ -219,15 +221,15 @@ export function NodeDetails({ server, liveLatencyResults, status, retentionDays,
       setLatencyLoading(false);
       return;
     }
-    let active = true;
-    api.latencyHistory(server.id, latencyHours)
-      .then((latency) => { if (active) {
+    const controller = new AbortController();
+    api.latencyHistory(server.id, latencyHours, controller.signal)
+      .then((latency) => { if (!controller.signal.aborted) {
         setLatencyTasks(latency.tasks);
         setLatencyPoints(mergeLatencySamples([], latency.points, latencyHours, latency.tasks.length));
       } })
-      .catch((reason) => { if (active) { setLatencyTasks([]); setLatencyPoints([]); setLatencyError(reason instanceof Error ? reason.message : ui(locale, "延迟数据加载失败", "Unable to load latency")); } })
-      .finally(() => { if (active) setLatencyLoading(false); });
-    return () => { active = false; };
+      .catch((reason) => { if (!controller.signal.aborted) { setLatencyTasks([]); setLatencyPoints([]); setLatencyError(reason instanceof Error ? reason.message : ui(locale, "延迟数据加载失败", "Unable to load latency")); } })
+      .finally(() => { if (!controller.signal.aborted) setLatencyLoading(false); });
+    return () => { controller.abort(); };
   }, [server.id, latencyHours, demo, locale]);
 
   useEffect(() => {
@@ -285,10 +287,10 @@ export function NodeDetails({ server, liveLatencyResults, status, retentionDays,
         color: LATENCY_COLORS[index % LATENCY_COLORS.length],
         latency: averageOf(samples.map((sample) => sample.latency_ms)),
         loss: averageOf(samples.map((sample) => sample.packet_loss)),
-        points: insertLatencyGaps(rawPoints, hours),
+        points: insertLatencyGaps(rawPoints, latencyHours),
       };
     });
-  }, [currentLatencyPoints, hours, latencyTasks]);
+  }, [currentLatencyPoints, latencyHours, latencyTasks]);
   const visibleLatencySeries = useMemo(
     () => latencySeries.filter((series) => !hiddenLatencyTaskIds.has(series.id)),
     [hiddenLatencyTaskIds, latencySeries],
@@ -300,8 +302,8 @@ export function NodeDetails({ server, liveLatencyResults, status, retentionDays,
     }
     return Array.from(timestamps)
       .sort((left, right) => left - right)
-      .map((timestamp) => ({ timestamp, label: chartTimeLabel(timestamp, hours, locale) }));
-  }, [hours, locale, latencySeries]);
+      .map((timestamp) => ({ timestamp, label: chartTimeLabel(timestamp, latencyHours, locale) }));
+  }, [latencyHours, locale, latencySeries]);
   const last = data[data.length - 1];
   const pingEnabled = latencyTasks.length > 0;
   const toggleLatencyTask = (taskId: string) => {

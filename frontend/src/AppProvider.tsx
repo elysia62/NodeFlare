@@ -99,67 +99,65 @@ export function AppProvider({ children }: { children: ReactNode }) {
   }>());
   const liveServersRef = useRef<Server[]>([]);
   const localeRef = useRef(config.locale);
-  const reloadQueueRef = useRef<ReturnType<typeof createRefreshQueue> | null>(null);
-
-  localeRef.current = config.locale;
+  useEffect(() => {
+    localeRef.current = config.locale;
+  }, [config.locale]);
 
   const dark = appearance ? appearance === "dark" : config.default_theme === "system" ? systemDark : config.default_theme === "dark";
   const background = resolveBackground(config.background_url, dark);
   const blur = themeToggle(config, "enableBlur");
   const carrierLatency = config.show_latency && themeToggle(config, "showCarrierLatency", false);
-  const isolatedTheme = config.active_theme_id !== 'builtin-nodeflare-glass'
-    || window.location.pathname.startsWith('/__theme-preview/');
+  const isolatedTheme = config.active_theme_id !== "builtin-nodeflare-glass"
+    || /^\/__theme-preview\/[a-f0-9]+\/?$/.test(window.location.pathname);
   useFavicon(configReady ? config.logo_url : undefined);
 
-  if (!reloadQueueRef.current) {
-    reloadQueueRef.current = createRefreshQueue(async (quiet) => {
-      if (!quiet) setLoading(true);
-      if (demoMode) {
-        setConfig(demoViewConfig);
-        setConfigReady(true);
-        setServers(demoServers);
-        setExchangeRates(demoExchangeRates);
-        setError("");
-        setLoading(false);
-        return;
+  const [reloadQueue] = useState(() => createRefreshQueue(async (quiet) => {
+    if (!quiet) setLoading(true);
+    if (demoMode) {
+      setConfig(demoViewConfig);
+      setConfigReady(true);
+      setServers(demoServers);
+      setExchangeRates(demoExchangeRates);
+      setError("");
+      setLoading(false);
+      return;
+    }
+    try {
+      const observationRequest = nodeObservation.current.beginSnapshot();
+      const result = await api.bootstrap();
+      // Set before any later request so server errors come back translated.
+      setApiLocale(result.config.locale);
+      setConfig(result.config);
+      setConfigReady(true);
+      serversRef.current = result.servers;
+      setServers(result.servers);
+      setExchangeRates(result.exchange_rates);
+      setAccess(result.access);
+      nodeObservation.current.acceptSnapshot(observationRequest);
+      refreshObservation();
+      if (result.access !== "ok") {
+        setLiveMetrics({});
       }
-      try {
-        const observationRequest = nodeObservation.current.beginSnapshot();
-        const result = await api.bootstrap();
-        // Set before any later request so server errors come back translated.
-        setApiLocale(result.config.locale);
-        setConfig(result.config);
-        setConfigReady(true);
-        serversRef.current = result.servers;
-        setServers(result.servers);
-        setExchangeRates(result.exchange_rates);
-        setAccess(result.access);
-        nodeObservation.current.acceptSnapshot(observationRequest);
-        refreshObservation();
-        if (result.access !== "ok") {
-          setLiveMetrics({});
-        }
-        setError("");
-      } catch (reason) {
-        const status = reason instanceof ApiError ? reason.status : 0;
-        if (status === 401 || status === 403) {
-          setAccess(status === 401 ? "login" : "turnstile");
-          serversRef.current = [];
-          setServers([]);
-          setLiveMetrics({});
-          setError(status === 403 && reason instanceof Error ? reason.message : "");
-        } else {
-          setError(reason instanceof Error ? reason.message : ui(localeRef.current, "无法加载节点状态", "Unable to load server status"));
-        }
-      } finally {
-        setLoading(false);
+      setError("");
+    } catch (reason) {
+      const status = reason instanceof ApiError ? reason.status : 0;
+      if (status === 401 || status === 403) {
+        setAccess(status === 401 ? "login" : "turnstile");
+        serversRef.current = [];
+        setServers([]);
+        setLiveMetrics({});
+        setError(status === 403 && reason instanceof Error ? reason.message : "");
+      } else {
+        setError(reason instanceof Error ? reason.message : ui(localeRef.current, "无法加载节点状态", "Unable to load server status"));
       }
-    });
-  }
+    } finally {
+      setLoading(false);
+    }
+  }));
 
   const reload = useCallback((quiet = false): Promise<void> => {
-    return reloadQueueRef.current!(quiet);
-  }, []);
+    return reloadQueue(quiet);
+  }, [reloadQueue]);
 
   const login = useCallback(async (username: string, password: string, turnstileToken: string, totpCode: string) => {
     const derived = await derivePassword(password, config.password_client_salt, config.locale);
@@ -239,6 +237,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
   }, [access, reload, isolatedTheme]);
 
   useEffect(() => {
+    if (isolatedTheme || demoMode || access !== "ok") return;
     let timer: number | undefined;
     const tick = () => {
       setClockNow(Date.now());
@@ -272,7 +271,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       window.removeEventListener("online", sync);
       window.removeEventListener("offline", sync);
     };
-  }, []);
+  }, [access, isolatedTheme]);
 
   useEffect(() => {
     // The theme bridge owns its public sockets; the host only refreshes access/config.

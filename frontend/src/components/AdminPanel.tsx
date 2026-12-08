@@ -101,13 +101,43 @@ export function AdminPanel({
   const remotePayloadReady = Boolean(remoteCommand.trim());
   const verificationDialog = useVerification(authenticated, locale);
 
-  remoteTasksRef.current = remoteTasks;
+  useEffect(() => {
+    remoteTasksRef.current = remoteTasks;
+  }, [remoteTasks]);
 
   const {
     database, databaseMigrationUrl, setDatabaseMigrationUrl, databaseMigrationResult,
-    restarting, exchangeRates, loadDatabase, reclaimDatabase, migrateDatabase,
+    restarting, exchangeRates, resetDatabaseState, loadDatabase, reclaimDatabase, migrateDatabase,
     restartAfterDatabaseMigration, refreshExchangeRates, exportDatabaseBackup, restoreDatabaseBackup,
   } = useDatabaseActions({ locale, setBusy, setError, setNotice, sensitiveProof });
+
+  const clearSessionState = useCallback(() => {
+    setAuthenticated(false);
+    setServers([]);
+    setDraggingId("");
+    setSelectedIds([]);
+    setSettings(null);
+    setExchangeRatesExpanded(false);
+    setThemes([]);
+    setThemeSettingsSchema(null);
+    setEditing(null);
+    setInstall(null);
+    setTwoFactorStatus(null);
+    setTwoFactorSetup(null);
+    setNewPasswordConfirmation("");
+    setTwoFactorSecretCopied(false);
+    setLoginSessions([]);
+    setLoginSessionsLoaded(false);
+    setRevokingSessionId("");
+    setRemoteSelectedIds([]);
+    setRemoteCommand("");
+    setRemoteTasks([]);
+    setRemoteQuery("");
+    remoteTasksRequestRef.current += 1;
+    remoteTasksRef.current = [];
+    setRemotePollingUntil(0);
+    resetDatabaseState();
+  }, [resetDatabaseState]);
 
   const load = useCallback(async () => {
     setBusy(true);
@@ -186,14 +216,14 @@ export function AdminPanel({
 
   useEffect(() => {
     const resetAuthentication = () => {
-      setAuthenticated(false);
+      clearSessionState();
       setAuthChecked(true);
       setError("");
       setNotice("");
     };
     window.addEventListener(ADMIN_UNAUTHORIZED_EVENT, resetAuthentication);
     return () => window.removeEventListener(ADMIN_UNAUTHORIZED_EVENT, resetAuthentication);
-  }, []);
+  }, [clearSessionState]);
 
   useEffect(() => {
     if (!notice) return;
@@ -294,9 +324,12 @@ export function AdminPanel({
   }
 
   async function remove(server: AdminServer) {
-    if (!window.confirm(ui(locale, `确认删除“${server.name}”及其全部历史数据？`, `Delete "${server.name}" and all its history?`))) return;
+    if (busy || !window.confirm(ui(locale, `确认删除“${server.name}”及其全部历史数据？`, `Delete "${server.name}" and all its history?`))) return;
+    setBusy(true);
+    setError("");
     try { await api.deleteServer(server.id); await load(); onChanged(); }
     catch (reason) { setError(reason instanceof Error ? reason.message : ui(locale, "删除失败", "Delete failed")); }
+    finally { setBusy(false); }
   }
 
   async function rotateAgentToken(server: AdminServer) {
@@ -359,33 +392,67 @@ export function AdminPanel({
 
   /** Apply a new order optimistically and roll back if the server rejects it. */
   async function persistOrder(next: AdminServer[]) {
+    if (busy) return;
     const previous = servers;
+    setBusy(true);
+    setError("");
     setServers(next);
     try { await api.reorderServers(next.map((server) => server.id)); onChanged(); }
     catch (reason) { setServers(previous); setError(reason instanceof Error ? reason.message : ui(locale, "排序失败", "Failed to reorder")); }
+    finally { setBusy(false); }
   }
 
   async function saveSite(event: FormEvent) {
     event.preventDefault();
     if (!settings) return;
+    let payload: Partial<Settings>;
+    if (tab === "appearance") {
+      payload = {
+        site_name: settings.site_name,
+        site_description: settings.site_description,
+        site_announcement: settings.site_announcement,
+        locale: settings.locale,
+        logo_url: settings.logo_url,
+        offline_threshold_seconds: settings.offline_threshold_seconds,
+        history_retention_days: settings.history_retention_days,
+      };
+    } else if (tab === "themeSettings") {
+      payload = {
+        default_theme: settings.default_theme,
+        background_url: settings.background_url,
+        public_dashboard: settings.public_dashboard,
+        theme_options: settings.theme_options,
+        show_search: settings.show_search,
+        show_groups: settings.show_groups,
+        show_stats: settings.show_stats,
+        show_assets: settings.show_assets,
+        show_traffic: settings.show_traffic,
+        show_speed: settings.show_speed,
+        show_price: settings.show_price,
+        show_expiry: settings.show_expiry,
+        show_latency: settings.show_latency,
+        show_uptime: settings.show_uptime,
+      };
+    } else if (tab === "security") {
+      payload = {
+        admin_username: settings.admin_username,
+        turnstile_enabled: settings.turnstile_enabled,
+        turnstile_login_enabled: settings.turnstile_login_enabled,
+        turnstile_site_key: settings.turnstile_site_key,
+        turnstile_secret_key: settings.turnstile_secret_key,
+      };
+    } else {
+      return;
+    }
     setBusy(true);
     setError("");
     setNotice("");
-    const payload: Partial<Settings> = { ...settings };
-    delete payload.admin_password_configured;
-    delete payload.totp_login_enabled;
-    delete payload.current_password_derived;
-    delete payload.current_totp_code;
     try {
-      if (payload.new_password) {
-        if (payload.new_password !== newPasswordConfirmation) throw new Error(ui(locale, "两次输入的新密码不一致", "The two new passwords do not match"));
-        payload.new_password_derived = await derivePassword(payload.new_password, config.password_client_salt, locale);
-        delete payload.new_password;
-      } else {
-        delete payload.new_password;
-        delete payload.new_password_derived;
-      }
       if (tab === "security") {
+        if (settings.new_password) {
+          if (settings.new_password !== newPasswordConfirmation) throw new Error(ui(locale, "两次输入的新密码不一致", "The two new passwords do not match"));
+          payload.new_password_derived = await derivePassword(settings.new_password, config.password_client_salt, locale);
+        }
         const proof = await sensitiveProof(ui(locale, "保存设置", "Save settings"));
         if (!proof) return;
         if (proof.totpCode) {
@@ -507,14 +574,7 @@ export function AdminPanel({
   async function logout() {
     try { await api.logout(); }
     finally {
-      setAuthenticated(false); setServers([]); setSettings(null); setSelectedIds([]);
-      setTwoFactorStatus(null); setTwoFactorSetup(null); setNewPasswordConfirmation("");
-      setTwoFactorSecretCopied(false);
-      setLoginSessions([]); setLoginSessionsLoaded(false); setRevokingSessionId("");
-      setRemoteSelectedIds([]); setRemoteCommand(""); setRemoteTasks([]); setRemoteQuery("");
-      remoteTasksRequestRef.current += 1;
-      remoteTasksRef.current = [];
-      setRemotePollingUntil(0);
+      clearSessionState();
     }
   }
 

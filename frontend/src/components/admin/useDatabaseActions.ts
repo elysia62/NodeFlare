@@ -1,4 +1,4 @@
-import { useState, type Dispatch, type SetStateAction } from "react";
+import { useCallback, useState, type Dispatch, type SetStateAction } from "react";
 import { api, type SensitiveProof } from "../../api";
 import { formatBytes } from "../../format";
 import { ui } from "../../locale";
@@ -19,6 +19,14 @@ export function useDatabaseActions({ locale, setBusy, setError, setNotice, sensi
   const [databaseMigrationResult, setDatabaseMigrationResult] = useState<DatabaseMigrationResult | null>(null);
   const [restarting, setRestarting] = useState(false);
   const [exchangeRates, setExchangeRates] = useState<ExchangeRates | null>(null);
+
+  const resetDatabaseState = useCallback(() => {
+    setDatabase(null);
+    setDatabaseMigrationUrl("");
+    setDatabaseMigrationResult(null);
+    setRestarting(false);
+    setExchangeRates(null);
+  }, []);
 
   async function loadDatabase() {
     setBusy(true); setError("");
@@ -58,7 +66,7 @@ export function useDatabaseActions({ locale, setBusy, setError, setNotice, sensi
       setDatabaseMigrationResult(result);
       setDatabase((current) => current ? { ...current, restart_required: result.restart_required } : current);
       const targetName = result.target_kind === "postgresql" ? "PostgreSQL" : "SQLite";
-      setNotice(ui(locale, `数据库已迁移到 ${targetName}，共 ${result.migrated_rows.toLocaleString()} 行（${formatBytes(result.size_bytes)}），业务写入已暂停，请重启服务`, `Migrated to ${targetName}: ${result.migrated_rows.toLocaleString()} rows (${formatBytes(result.size_bytes)}). Writes are paused; restart the service`));
+      setNotice(ui(locale, `数据库已迁移到 ${targetName}，共 ${result.migrated_rows.toLocaleString(locale || undefined)} 行（${formatBytes(result.size_bytes)}），业务写入已暂停，请重启服务`, `Migrated to ${targetName}: ${result.migrated_rows.toLocaleString(locale || undefined)} rows (${formatBytes(result.size_bytes)}). Writes are paused; restart the service`));
     } catch (reason) { setError(reason instanceof Error ? reason.message : ui(locale, "数据库迁移失败", "Database migration failed")); }
     finally { setBusy(false); }
   }
@@ -123,7 +131,7 @@ export function useDatabaseActions({ locale, setBusy, setError, setNotice, sensi
       const proof = await sensitiveProof(ui(locale, "恢复备份", "Restore backup"));
       if (!proof) return;
       const result = await api.restoreDatabaseBackup(file, proof);
-      window.alert(ui(locale, `数据库已恢复 ${result.restored_rows.toLocaleString()} 行，请使用备份中的管理员账号重新登录。`, `Restored ${result.restored_rows.toLocaleString()} rows. Sign in again with the admin account from the backup.`));
+      window.alert(ui(locale, `数据库已恢复 ${result.restored_rows.toLocaleString(locale || undefined)} 行，请使用备份中的管理员账号重新登录。`, `Restored ${result.restored_rows.toLocaleString(locale || undefined)} rows. Sign in again with the admin account from the backup.`));
       window.location.reload();
     } catch (reason) { setError(reason instanceof Error ? reason.message : ui(locale, "恢复数据库备份失败", "Failed to restore the database backup")); }
     finally { setBusy(false); }
@@ -131,7 +139,7 @@ export function useDatabaseActions({ locale, setBusy, setError, setNotice, sensi
 
   return {
     database, databaseMigrationUrl, setDatabaseMigrationUrl, databaseMigrationResult,
-    restarting, exchangeRates, loadDatabase, reclaimDatabase, migrateDatabase,
+    restarting, exchangeRates, resetDatabaseState, loadDatabase, reclaimDatabase, migrateDatabase,
     restartAfterDatabaseMigration, refreshExchangeRates, exportDatabaseBackup, restoreDatabaseBackup,
   };
 }

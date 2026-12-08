@@ -94,8 +94,17 @@ export function useNodeLatency(
   const [loading, setLoading] = useState(enabled);
 
   const latencySnapshot = useRef(server.latency);
-  latencySnapshot.current = server.latency;
+  const wasLiveConnectedRef = useRef(liveConnected);
+  const needsReconnectRefreshRef = useRef(false);
   const taskSignature = JSON.stringify(server.latency.map((point) => [point.task_id, point.name, point.task_type, point.target, point.port]));
+  const hasCarrierSelection = carrierSelection !== null;
+  const carrierTelecom = carrierSelection?.telecom ?? "";
+  const carrierUnicom = carrierSelection?.unicom ?? "";
+  const carrierMobile = carrierSelection?.mobile ?? "";
+
+  useEffect(() => {
+    latencySnapshot.current = server.latency;
+  }, [server.latency]);
 
   useEffect(() => {
     // Reset history when the node/task list changes, not on each live sample.
@@ -103,6 +112,11 @@ export function useNodeLatency(
   }, [server.id, taskSignature]);
 
   useEffect(() => {
+    const wasConnected = wasLiveConnectedRef.current;
+    wasLiveConnectedRef.current = liveConnected;
+    if (wasConnected && !liveConnected) {
+      needsReconnectRefreshRef.current = true;
+    }
     if (!enabled) { setLoading(false); return; }
     let stopped = false;
     let running = false;
@@ -160,7 +174,11 @@ export function useNodeLatency(
     };
     const resume = () => {
       clearTimer();
-      if (!stopped && canRefresh() && !running) void load(false);
+      if (!stopped && canRefresh() && !running) {
+        const force = liveConnected && needsReconnectRefreshRef.current;
+        if (force) needsReconnectRefreshRef.current = false;
+        void load(force);
+      }
     };
     const pause = () => clearTimer();
     const handleVisibility = () => {
@@ -171,7 +189,11 @@ export function useNodeLatency(
     document.addEventListener("visibilitychange", handleVisibility);
     window.addEventListener("online", resume);
     window.addEventListener("offline", pause);
-    if (canRefresh()) void load(liveConnected);
+    if (canRefresh()) {
+      const force = liveConnected && needsReconnectRefreshRef.current;
+      if (force) needsReconnectRefreshRef.current = false;
+      void load(force);
+    }
     return () => {
       stopped = true;
       clearTimer();
@@ -203,9 +225,13 @@ export function useNodeLatency(
     const averageLoss = averageOf(points.map((point) => point.packet_loss));
 
     const carriers: CarrierLatencyRow[] = [];
-    if (carrierSelection) {
+    if (hasCarrierSelection) {
       const available = taskRefs(points);
-      const selected = selectCarrierTasks(available, carrierSelection);
+      const selected = selectCarrierTasks(available, {
+        telecom: carrierTelecom,
+        unicom: carrierUnicom,
+        mobile: carrierMobile,
+      });
       for (const slot of CARRIER_SLOTS) {
         const task = selected.get(slot.key);
         const samples = task ? byTask.get(task.id) ?? [] : [];
@@ -232,5 +258,5 @@ export function useNodeLatency(
       lossBars: buckets.length ? lossBars(buckets, "all", locale) : emptyBars(placeholder),
       carriers,
     };
-  }, [carrierSelection, loading, locale, points]);
+  }, [carrierMobile, carrierTelecom, carrierUnicom, hasCarrierSelection, loading, locale, points]);
 }

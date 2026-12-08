@@ -87,7 +87,12 @@ export function attachThemeBridge(frame: HTMLIFrameElement, navigate: (path: str
       if (!url || sockets.size >= 4 || sockets.has(id)) {
         reply({ id, event: 'error' }); reply({ id, event: 'close', code: 1008 }); return;
       }
-      const socket = new WebSocket(url);
+      let socket: WebSocket;
+      try {
+        socket = new WebSocket(url);
+      } catch {
+        reply({ id, event: 'error' }); reply({ id, event: 'close', code: 1008 }); return;
+      }
       sockets.set(id, socket);
       socket.binaryType = 'arraybuffer';
       socket.onopen = () => reply({ id, event: 'open' });

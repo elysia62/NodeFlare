@@ -40,7 +40,7 @@ export function ThemeFrame({ themeId, preview, locale }: { themeId: string; prev
         if (url.origin !== location.origin || url.pathname !== path || url.hash
           || !/^\?__nodeflare_theme=(?:active-[a-f0-9]+|preview-[a-f0-9]{48})$/.test(url.search)) throw new Error('Invalid theme source');
         if (!controller.signal.aborted) setSource(data.src);
-      }).catch(reason => { if (!controller.signal.aborted) setError(String(reason.message)); });
+      }).catch(reason => { if (!controller.signal.aborted) setError(reason instanceof Error ? reason.message : String(reason)); });
     return () => controller.abort();
   }, [themeId, preview, locale, path]);
   useLayoutEffect(() => frame.current ? attachThemeBridge(frame.current, navigate) : undefined, [source, navigate]);

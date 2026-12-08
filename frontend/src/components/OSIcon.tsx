@@ -25,8 +25,8 @@ function systemInfo(os: string | null | undefined) {
 }
 
 export function OSIcon({ os, size = 16 }: { os: string | null | undefined; size?: number }) {
-  const [failed, setFailed] = useState(false);
+  const [failedFile, setFailedFile] = useState<string | null>(null);
   const info = systemInfo(os);
-  if (failed) return <MonitorCog size={size} className="os-icon-fallback" aria-label={info.name} />;
-  return <img className="os-icon" src={`/os-icons/${info.file}`} width={size} height={size} alt={info.name} title={info.name} loading="lazy" onError={() => setFailed(true)} />;
+  if (failedFile === info.file) return <MonitorCog size={size} className="os-icon-fallback" aria-label={info.name} />;
+  return <img className="os-icon" src={`/os-icons/${info.file}`} width={size} height={size} alt={info.name} title={info.name} loading="lazy" onError={() => setFailedFile(info.file)} />;
 }

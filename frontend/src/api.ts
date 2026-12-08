@@ -64,6 +64,21 @@ function sensitiveHeaders(proof: SensitiveProof): Headers {
   return headers;
 }
 
+function requestSignal(signal?: AbortSignal, timeoutMs = 15_000): AbortSignal {
+  const timeout = AbortSignal.timeout(timeoutMs);
+  if (!signal) return timeout;
+  if (typeof AbortSignal.any === "function") return AbortSignal.any([timeout, signal]);
+  const controller = new AbortController();
+  const abort = () => controller.abort(signal.aborted ? signal.reason : timeout.reason);
+  if (signal.aborted || timeout.aborted) {
+    abort();
+  } else {
+    signal.addEventListener("abort", abort, { once: true });
+    timeout.addEventListener("abort", abort, { once: true });
+  }
+  return controller.signal;
+}
+
 export const api = {
   rotateAgentToken: (id: string, proof: SensitiveProof) =>
     request<{ agent_token: string }>(`/api/admin/servers/${encodeURIComponent(id)}/agent-token/rotate`, { method: "POST", headers: sensitiveHeaders(proof) }, true),
@@ -71,10 +86,10 @@ export const api = {
   exchangeRates: () => request<ExchangeRates>("/api/exchange-rates"),
   refreshExchangeRates: () => request<ExchangeRates>("/api/admin/exchange-rates/refresh", { method: "POST" }, true),
   adminServers: () => request<{ servers: AdminServer[] }>("/api/admin/servers", {}, true),
-  history: (id: string, hours: number) =>
-    request<{ points: HistoryPoint[] }>(`/api/history/${encodeURIComponent(id)}?hours=${hours}`, { cache: "no-store", signal: AbortSignal.timeout(15_000) }),
-  latencyHistory: (id: string, hours: number) =>
-    request<{ tasks: LatencyTestPoint[]; points: LatencySample[] }>(`/api/latency/${encodeURIComponent(id)}?hours=${hours}`, { cache: "no-store", signal: AbortSignal.timeout(15_000) }),
+  history: (id: string, hours: number, signal?: AbortSignal) =>
+    request<{ points: HistoryPoint[] }>(`/api/history/${encodeURIComponent(id)}?hours=${hours}`, { cache: "no-store", signal: requestSignal(signal) }),
+  latencyHistory: (id: string, hours: number, signal?: AbortSignal) =>
+    request<{ tasks: LatencyTestPoint[]; points: LatencySample[] }>(`/api/latency/${encodeURIComponent(id)}?hours=${hours}`, { cache: "no-store", signal: requestSignal(signal) }),
   verifyTurnstile: (token: string) =>
     request<void>("/api/turnstile/verify", { method: "POST", body: JSON.stringify({ token }) }),
   login: async (username: string, passwordDerived: string, turnstileToken: string, totpCode = "") => {

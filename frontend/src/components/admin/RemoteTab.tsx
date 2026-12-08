@@ -66,7 +66,7 @@ export function RemoteTab({ locale, servers, busy, selectTab, createRemoteTask, 
           {remoteTasks.map((task) => {
             const server = remoteServerById.get(task.server_id);
             return <div key={task.id} className="task-item remote-result-item">
-              <div className="task-header"><strong className="remote-result-server">{server?.name ?? task.server_id}</strong><span className={`task-status ${task.status}`}>{remoteTaskStatusLabels(locale)[task.status]}</span><span className="task-time">{new Date(task.requested_at * 1000).toLocaleString()}</span></div>
+              <div className="task-header"><strong className="remote-result-server">{server?.name ?? task.server_id}</strong><span className={`task-status ${task.status}`}>{remoteTaskStatusLabels(locale)[task.status]}</span><span className="task-time">{new Date(task.requested_at * 1000).toLocaleString(locale || undefined)}</span></div>
               {task.status === "success" || task.status === "failed" ? <pre className={`task-result ${task.status}`}>{task.result || ui(locale, "（命令没有输出）", "(no output)")}</pre> : <p className="task-progress">{task.status === "pending" ? ui(locale, "等待 Agent 确认接收；断线后不会自动重发命令。", "Waiting for the agent to acknowledge; it will not be resent after a disconnect.") : ui(locale, "Agent 已接收，正在等待执行结果…", "Received by the agent; waiting for the result…")}</p>}
             </div>;
           })}

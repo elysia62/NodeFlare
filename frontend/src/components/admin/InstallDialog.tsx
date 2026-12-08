@@ -31,15 +31,15 @@ export function installCommandFor(install: AgentInstallInfo, platform: AgentPlat
   // would otherwise stall before the mirror is ever consulted.
   const script = (name: string) => mirroredUrl(mirror, `${AGENT_SCRIPT_BASE}/${name}`);
   if (platform === "windows") {
-    return `Invoke-WebRequest -UseBasicParsing -Uri "${script("install.ps1")}" -OutFile "$env:TEMP\\nodeflare-install.ps1"\nUnblock-File "$env:TEMP\\nodeflare-install.ps1"\n& "$env:TEMP\\nodeflare-install.ps1" -e ${powershellLiteral(origin)} -t ${powershellLiteral(install.agent_token)}${powershellMirror}${powershellPermission}`;
+    return `Invoke-WebRequest -UseBasicParsing -Uri ${powershellLiteral(script("install.ps1"))} -OutFile "$env:TEMP\\nodeflare-install.ps1"\nUnblock-File "$env:TEMP\\nodeflare-install.ps1"\n& "$env:TEMP\\nodeflare-install.ps1" -e ${powershellLiteral(origin)} -t ${powershellLiteral(install.agent_token)}${powershellMirror}${powershellPermission}`;
   }
   if (platform === "macos") {
-    return `curl -fsSL ${script("install-macos.sh")} | sudo sh -s -- -e ${shellLiteral(origin)} -t ${shellLiteral(install.agent_token)}${shellMirror}${shellPermission}`;
+    return `curl -fsSL ${shellLiteral(script("install-macos.sh"))} | sudo sh -s -- -e ${shellLiteral(origin)} -t ${shellLiteral(install.agent_token)}${shellMirror}${shellPermission}`;
   }
   if (platform === "freebsd") {
-    return `fetch -qo - ${script("install-freebsd.sh")} | sudo sh -s -- -e ${shellLiteral(origin)} -t ${shellLiteral(install.agent_token)}${shellMirror}${shellPermission}`;
+    return `fetch -qo - ${shellLiteral(script("install-freebsd.sh"))} | sudo sh -s -- -e ${shellLiteral(origin)} -t ${shellLiteral(install.agent_token)}${shellMirror}${shellPermission}`;
   }
-  return `curl -fsSL ${script("agent.sh")} | sudo sh -s -- -e ${shellLiteral(origin)} -t ${shellLiteral(install.agent_token)}${shellMirror}${shellPermission}`;
+  return `curl -fsSL ${shellLiteral(script("agent.sh"))} | sudo sh -s -- -e ${shellLiteral(origin)} -t ${shellLiteral(install.agent_token)}${shellMirror}${shellPermission}`;
 }
 
 /** Modal that shows the per-platform Agent install command. */

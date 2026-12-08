@@ -1,4 +1,4 @@
-import { StrictMode, useCallback, useEffect, useState } from "react";
+import { StrictMode, useCallback, useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { api, setApiLocale } from "./api";
 import { AdminPanel } from "./components/AdminPanel";
@@ -16,6 +16,10 @@ function AdminApp() {
   useFavicon(config?.logo_url);
   // Before the config arrives there is no configured locale; fall back to the browser.
   const locale = config?.locale ?? (navigator.language.toLowerCase().startsWith("zh") ? "zh-CN" : "en");
+  const localeRef = useRef(locale);
+  useEffect(() => {
+    localeRef.current = locale;
+  }, [locale]);
 
   const loadConfig = useCallback(async () => {
     try {
@@ -24,9 +28,9 @@ function AdminApp() {
       setConfig(next.config);
       setError("");
     } catch (reason) {
-      setError(reason instanceof Error ? reason.message : ui(locale, "无法加载管理面板", "Unable to load the admin panel"));
+      setError(reason instanceof Error ? reason.message : ui(localeRef.current, "无法加载管理面板", "Unable to load the admin panel"));
     }
-  }, [locale]);
+  }, []);
 
   useEffect(() => { void loadConfig(); }, [loadConfig]);
   useEffect(() => {

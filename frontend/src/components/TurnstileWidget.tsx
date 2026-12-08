@@ -54,8 +54,10 @@ export function TurnstileWidget({
   const [verified, setVerified] = useState(false);
   const verifyCallback = useRef(onVerify);
   const errorCallback = useRef(onError);
-  verifyCallback.current = onVerify;
-  errorCallback.current = onError;
+  useEffect(() => {
+    verifyCallback.current = onVerify;
+    errorCallback.current = onError;
+  }, [onVerify, onError]);
 
   useEffect(() => {
     let cancelled = false;
@@ -70,14 +72,17 @@ export function TurnstileWidget({
         theme,
         size: "flexible",
         callback: (token: string) => {
+          if (cancelled) return;
           setVerified(true);
           verifyCallback.current(token);
         },
         "expired-callback": () => {
+          if (cancelled) return;
           setVerified(false);
           verifyCallback.current("");
         },
         "error-callback": () => {
+          if (cancelled) return;
           setVerified(false);
           verifyCallback.current("");
           errorCallback.current(locale === "en"
@@ -85,7 +90,9 @@ export function TurnstileWidget({
             : "Cloudflare 验证暂时不可用，请刷新重试");
         },
       });
-    }).catch(() => errorCallback.current(locale === "en" ? "Failed to load the verification widget" : "验证组件加载失败"));
+    }).catch(() => {
+      if (!cancelled) errorCallback.current(locale === "en" ? "Failed to load the verification widget" : "验证组件加载失败");
+    });
     return () => {
       cancelled = true;
       if (widgetId.current && window.turnstile) window.turnstile.remove(widgetId.current);
