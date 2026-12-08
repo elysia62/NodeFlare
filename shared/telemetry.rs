@@ -15,8 +15,8 @@ pub const MAX_DECODED_BYTES: usize = 2 * 1024 * 1024;
 pub const MAX_SAMPLES: usize = 720;
 pub const AGENT_REPORT_MAX_AGE_SECONDS: i64 = 2 * 60 * 60;
 const AGENT_REPORT_MAX_BYTES: usize = 256 * 1024;
-const AGENT_REPORT_MAX_DISKS: usize = 128;
-const AGENT_REPORT_MAX_GPUS: usize = 32;
+pub const AGENT_REPORT_MAX_DISKS: usize = 128;
+pub const AGENT_REPORT_MAX_GPUS: usize = 32;
 pub const AGENT_REPORT_MAX_LATENCY_RESULTS: usize = 2048;
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
@@ -385,7 +385,31 @@ pub fn valid_report(report: &Report, current: i64) -> bool {
         return false;
     }
 
-    serde_json::to_vec(report).is_ok_and(|encoded| encoded.len() <= AGENT_REPORT_MAX_BYTES)
+    serialized_json_len(report).is_ok_and(|length| length <= AGENT_REPORT_MAX_BYTES)
+}
+
+struct CountingWriter {
+    len: usize,
+}
+
+impl std::io::Write for CountingWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.len = self.len.saturating_add(buf.len());
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Computes the serialized JSON byte length without allocating an output buffer.
+pub fn serialized_json_len<T: Serialize>(
+    value: &T,
+) -> std::result::Result<usize, serde_json::Error> {
+    let mut writer = CountingWriter { len: 0 };
+    serde_json::to_writer(&mut writer, value)?;
+    Ok(writer.len)
 }
 
 #[cfg(test)]

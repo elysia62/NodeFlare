@@ -51,12 +51,12 @@ pub async fn create_task(
     Extension(user): Extension<AuthenticatedUser>,
     Json(input): Json<CreateRemoteTaskRequest>,
 ) -> Result<Response, ApiResponse> {
-    if let Some(seconds) = state.sensitive_attempts.retry_after(&user.session_id) {
-        return Err(ApiResponse::throttled(
-            format!("验证码尝试过多，请在 {seconds} 秒后重试"),
-            seconds,
-        ));
-    }
+    let attempt = state
+        .sensitive_attempts
+        .begin(&user.username)
+        .map_err(|seconds| {
+            ApiResponse::throttled(format!("验证码尝试过多，请在 {seconds} 秒后重试"), seconds)
+        })?;
     let command = input.command.as_str();
     let server_ids = remote_server_ids(&input);
     if server_ids.is_empty()
@@ -76,11 +76,11 @@ pub async fn create_task(
         &input.totp_code,
     ) {
         if error.status == StatusCode::UNPROCESSABLE_ENTITY {
-            state.sensitive_attempts.record_failure(&user.session_id);
+            attempt.record_failure();
         }
         return Err(error);
     }
-    state.sensitive_attempts.clear(&user.session_id);
+    attempt.clear();
     let known_server_ids = crate::db::queries::all_server_ids(&state.db)
         .await
         .map_err(ApiResponse::internal)?;

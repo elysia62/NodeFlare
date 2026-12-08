@@ -1,8 +1,70 @@
 use crate::models::{WebhookPreset, WebhookSettingsInput};
 use anyhow::{Result, ensure};
+use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use reqwest::header::{CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
 use serde_json::Value;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::sync::Arc;
 use std::time::Duration;
+
+/// Blocks link-local, cloud metadata, unspecified, multicast, and broadcast
+/// addresses so webhooks cannot target cloud instance metadata endpoints
+/// (including via DNS rebinding) while keeping self-hosted LAN/localhost
+/// notification services (Gotify, ntfy, Bark) working.
+fn is_forbidden_webhook_ip(ip: IpAddr) -> bool {
+    match ip.to_canonical() {
+        IpAddr::V4(v4) => {
+            let octets = v4.octets();
+            v4.is_unspecified()
+                || v4.is_link_local()
+                || v4.is_broadcast()
+                || v4.is_multicast()
+                || octets[0] == 0
+                || octets[0] >= 240
+                || v4 == Ipv4Addr::new(100, 100, 100, 200)
+        }
+        IpAddr::V6(v6) => {
+            let segments = v6.segments();
+            v6.is_unspecified()
+                || v6.is_multicast()
+                || (segments[0] & 0xffc0) == 0xfe80
+                || v6 == Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254)
+        }
+    }
+}
+
+struct SafeWebhookResolver;
+
+impl Resolve for SafeWebhookResolver {
+    fn resolve(&self, name: Name) -> Resolving {
+        let host = name.as_str().to_string();
+        Box::pin(async move {
+            let resolved = tokio::net::lookup_host((host.as_str(), 0))
+                .await
+                .map_err(|error| Box::new(error) as Box<dyn std::error::Error + Send + Sync>)?;
+            let mut allowed = Vec::new();
+            for address in resolved {
+                if is_forbidden_webhook_ip(address.ip()) {
+                    return Err(Box::new(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "Webhook URL 不允许访问链路本地或云元数据地址",
+                    ))
+                        as Box<dyn std::error::Error + Send + Sync>);
+                }
+                allowed.push(address);
+            }
+            if allowed.is_empty() {
+                return Err(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::AddrNotAvailable,
+                    "Webhook 主机名无法解析",
+                ))
+                    as Box<dyn std::error::Error + Send + Sync>);
+            }
+            let iter: Addrs = Box::new(allowed.into_iter());
+            Ok(iter)
+        })
+    }
+}
 
 pub const DEFAULT_BODY: &str = r#"{"event":"{{event}}","node":"{{node}}","title":"{{title}}","message":"{{message}}","site":"{{site}}","time":"{{time}}"}"#;
 
@@ -23,6 +85,7 @@ fn client_builder() -> reqwest::ClientBuilder {
         .user_agent(format!("NodeFlare/{}", crate::config::VERSION))
         .connect_timeout(Duration::from_secs(5))
         .redirect(reqwest::redirect::Policy::none())
+        .dns_resolver(Arc::new(SafeWebhookResolver))
 }
 
 fn request_headers(input: &str) -> Result<HeaderMap> {
@@ -41,7 +104,14 @@ fn request_headers(input: &str) -> Result<HeaderMap> {
         ensure!(
             !matches!(
                 name.as_str(),
-                "host" | "content-length" | "transfer-encoding" | "connection"
+                "host"
+                    | "content-length"
+                    | "transfer-encoding"
+                    | "connection"
+                    | "metadata-flavor"
+                    | "metadata"
+                    | "x-aws-ec2-metadata-token"
+                    | "x-aws-ec2-metadata-token-ttl-seconds"
             ),
             "Webhook 请求头不能覆盖连接或长度信息"
         );
@@ -99,6 +169,15 @@ pub fn validate(settings: &WebhookSettingsInput) -> Result<()> {
             && url.fragment().is_none(),
         "Webhook URL 无效"
     );
+    match url.host() {
+        Some(url::Host::Ipv4(ip)) if is_forbidden_webhook_ip(IpAddr::V4(ip)) => {
+            anyhow::bail!("Webhook URL 不允许访问链路本地或云元数据地址");
+        }
+        Some(url::Host::Ipv6(ip)) if is_forbidden_webhook_ip(IpAddr::V6(ip)) => {
+            anyhow::bail!("Webhook URL 不允许访问链路本地或云元数据地址");
+        }
+        _ => {}
+    }
     request_headers(&settings.headers)?;
     ensure!(
         !settings.body.trim().is_empty() && settings.body.len() <= 16 * 1024,
@@ -127,7 +206,7 @@ pub async fn send(
     tz: &str,
 ) -> Result<()> {
     validate(settings)?;
-    let mut response = client
+    let response = client
         .post(&settings.url)
         .timeout(Duration::from_secs(10))
         .headers(request_headers(&settings.headers)?)
@@ -146,18 +225,7 @@ pub async fn send(
         "Webhook 请求失败（HTTP {}）",
         status.as_u16()
     );
-    let mut bytes = Vec::new();
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .map_err(reqwest::Error::without_url)?
-    {
-        ensure!(
-            bytes.len() + chunk.len() <= 64 * 1024,
-            "Webhook 响应超过 64 KiB"
-        );
-        bytes.extend_from_slice(&chunk);
-    }
+    let bytes = crate::read_bounded_body(response, 64 * 1024, "Webhook 响应超过 64 KiB").await?;
     let expected = match settings.preset {
         WebhookPreset::Bark => Some(("code", 200)),
         WebhookPreset::Wecom | WebhookPreset::Dingtalk => Some(("errcode", 0)),
@@ -250,9 +318,20 @@ mod tests {
             "https://user:secret@example.com",
             "https://example.com#fragment",
             "not a URL",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://[::ffff:169.254.169.254]/latest/meta-data/",
+            "http://[fd00:ec2::254]/latest/meta-data/",
+            "http://[fe80::1]/",
+            "http://100.100.100.200/latest/meta-data/",
+            "http://0.0.0.0/",
         ] {
             settings.url = url.into();
-            assert!(validate(&settings).is_err());
+            assert!(validate(&settings).is_err(), "{url} should be rejected");
+        }
+        settings.url = "https://example.com/push".into();
+        for header in ["Metadata-Flavor: Google", "X-aws-ec2-metadata-token: abc"] {
+            settings.headers = header.into();
+            assert!(validate(&settings).is_err(), "{header} should be rejected");
         }
     }
 

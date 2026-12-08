@@ -78,24 +78,25 @@ impl IntoResponse for ApiResponse {
     }
 }
 
-pub fn bearer_or_cookie(headers: &HeaderMap) -> Option<String> {
-    if let Some(value) = headers
+pub fn bearer_token(headers: &HeaderMap) -> Option<String> {
+    headers
         .get(axum::http::header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.strip_prefix("Bearer "))
         .filter(|value| !value.is_empty())
-    {
-        return Some(value.to_string());
-    }
-    cookie(headers, "nodeflare_admin")
+        .map(str::to_string)
+}
+
+pub fn bearer_or_cookie(headers: &HeaderMap) -> Option<String> {
+    bearer_token(headers).or_else(|| cookie(headers, "nodeflare_admin"))
 }
 
 pub fn cookie(headers: &HeaderMap, name: &str) -> Option<String> {
     headers
-        .get(axum::http::header::COOKIE)?
-        .to_str()
-        .ok()?
-        .split(';')
+        .get_all(axum::http::header::COOKIE)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(';'))
         .map(str::trim)
         .find_map(|pair| {
             let (key, value) = pair.split_once('=')?;
@@ -119,7 +120,8 @@ pub fn hostname(headers: &HeaderMap) -> Option<String> {
 }
 
 fn trusted_proxy(address: std::net::IpAddr, trusted: &[ipnet::IpNet]) -> bool {
-    trusted.iter().any(|network| network.contains(&address))
+    let canonical = address.to_canonical();
+    trusted.iter().any(|network| network.contains(&canonical))
 }
 
 pub fn client_ip(
@@ -127,32 +129,38 @@ pub fn client_ip(
     peer: std::net::SocketAddr,
     trusted: &[ipnet::IpNet],
 ) -> String {
-    if !trusted_proxy(peer.ip(), trusted) {
-        return peer.ip().to_string();
+    let peer_ip = peer.ip().to_canonical();
+    if !trusted_proxy(peer_ip, trusted) {
+        return peer_ip.to_string();
     }
-    let mut chain = Vec::new();
-    for value in headers.get_all("x-forwarded-for") {
+    // Walk X-Forwarded-For from right to left so client-supplied garbage or
+    // oversized prefixes on the left cannot force a fallback to `peer_ip`.
+    let values = headers
+        .get_all("x-forwarded-for")
+        .iter()
+        .collect::<Vec<_>>();
+    let mut last_valid = None;
+    let mut trusted_hops = 0usize;
+    for value in values.into_iter().rev() {
         let Ok(value) = value.to_str() else {
-            return peer.ip().to_string();
+            return last_valid.unwrap_or(peer_ip).to_string();
         };
-        for address in value.split(',') {
-            let Ok(address) = address.trim().parse::<std::net::IpAddr>() else {
-                return peer.ip().to_string();
+        for raw in value.rsplit(',') {
+            let Ok(address) = raw.trim().parse::<std::net::IpAddr>() else {
+                return last_valid.unwrap_or(peer_ip).to_string();
             };
-            chain.push(address);
-            if chain.len() > 32 {
-                return peer.ip().to_string();
+            let canonical = address.to_canonical();
+            if !trusted_proxy(canonical, trusted) {
+                return canonical.to_string();
+            }
+            last_valid = Some(canonical);
+            trusted_hops += 1;
+            if trusted_hops >= 32 {
+                return canonical.to_string();
             }
         }
     }
-    chain
-        .iter()
-        .rev()
-        .find(|address| !trusted_proxy(**address, trusted))
-        .or_else(|| chain.first())
-        .copied()
-        .unwrap_or_else(|| peer.ip())
-        .to_string()
+    last_valid.unwrap_or(peer_ip).to_string()
 }
 
 pub fn request_is_secure(
@@ -162,10 +170,14 @@ pub fn request_is_secure(
 ) -> bool {
     trusted_proxy(peer.ip(), trusted)
         && headers
-            .get("x-forwarded-proto")
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.split(',').next())
-            .is_some_and(|value| value.trim().eq_ignore_ascii_case("https"))
+            .get_all("x-forwarded-proto")
+            .iter()
+            .rev()
+            .filter_map(|value| value.to_str().ok())
+            .flat_map(|value| value.rsplit(','))
+            .map(str::trim)
+            .find(|value| !value.is_empty())
+            .is_some_and(|value| value.eq_ignore_ascii_case("https"))
 }
 
 pub fn admin_cookie(token: &str, max_age: i64, secure: bool) -> String {
@@ -234,5 +246,62 @@ mod tests {
         let peer = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 12345);
         let trusted = ["127.0.0.1/32".parse().unwrap()];
         assert_eq!(client_ip(&headers, peer, &trusted), "127.0.0.1");
+    }
+
+    #[test]
+    fn malformed_or_long_client_xff_prefix_cannot_spoof_proxy_ip() {
+        let peer = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 12345);
+        let trusted = ["127.0.0.1/32".parse().unwrap()];
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("not-an-ip, 203.0.113.9"),
+        );
+        assert_eq!(client_ip(&headers, peer, &trusted), "203.0.113.9");
+
+        let long_prefix = (0..40)
+            .map(|i| format!("198.51.100.{}", i % 250))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-forwarded-for",
+            HeaderValue::from_str(&format!("{long_prefix}, 203.0.113.11")).unwrap(),
+        );
+        assert_eq!(client_ip(&headers, peer, &trusted), "203.0.113.11");
+    }
+
+    #[test]
+    fn ipv4_mapped_ipv6_peer_matches_ipv4_trusted_proxy_and_rightmost_proto() {
+        let mapped = Ipv4Addr::LOCALHOST.to_ipv6_mapped();
+        let peer = SocketAddr::new(IpAddr::V6(mapped), 12345);
+        let trusted = ["127.0.0.1/32".parse().unwrap()];
+
+        let mut headers = HeaderMap::new();
+        headers.insert("x-forwarded-for", HeaderValue::from_static("203.0.113.7"));
+        headers.insert("x-forwarded-proto", HeaderValue::from_static("http, https"));
+        assert_eq!(client_ip(&headers, peer, &trusted), "203.0.113.7");
+        assert!(request_is_secure(&headers, peer, &trusted));
+
+        headers.insert("x-forwarded-proto", HeaderValue::from_static("https, http"));
+        assert!(!request_is_secure(&headers, peer, &trusted));
+    }
+
+    #[test]
+    fn reads_cookies_across_multiple_cookie_headers() {
+        let mut headers = HeaderMap::new();
+        headers.append(
+            axum::http::header::COOKIE,
+            HeaderValue::from_static("other=1"),
+        );
+        headers.append(
+            axum::http::header::COOKIE,
+            HeaderValue::from_static("nodeflare_admin=secret-token"),
+        );
+        assert_eq!(
+            cookie(&headers, "nodeflare_admin").as_deref(),
+            Some("secret-token")
+        );
     }
 }

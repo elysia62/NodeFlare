@@ -244,6 +244,7 @@ pub(crate) async fn replace_task_servers(
             groups.join(",")
         );
         sqlx::query_with(AssertSqlSafe(sql), arguments)
+            .persistent(false)
             .execute(&mut **transaction)
             .await?;
     }

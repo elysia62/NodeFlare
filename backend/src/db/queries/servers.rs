@@ -84,46 +84,43 @@ pub async fn list_servers_with_live(
     include_hidden: bool,
     live: &HashMap<String, AgentReport>,
 ) -> Result<Vec<ServerView>> {
-    let statement = if include_hidden {
-        "SELECT s.id, s.name, s.region, s.group_name, s.tags, s.hidden, s.expires_at, \
-         s.traffic_limit, s.traffic_limit_type, s.price, s.billing_cycle, s.currency, \
-         s.auto_renewal, s.last_ip, s.ip_v4, s.ip_v6, s.network_interface, s.reset_day, s.reset_timezone, \
-         s.report_interval, s.collect_interval, s.rx_correction, s.tx_correction, \
-         s.agent_mirror, s.agent_remote_control, s.offline_notify_disabled, s.auto_update, \
-         l.latest_json, \
-         (SELECT value FROM settings WHERE key='offline_threshold_seconds') AS offline_threshold \
-         FROM servers s LEFT JOIN server_latest_state l ON l.server_id=s.id \
-         ORDER BY s.sort_order, s.created_at"
+    let filter = if include_hidden {
+        ""
     } else {
+        "WHERE s.hidden=0 "
+    };
+    let statement = format!(
         "SELECT s.id, s.name, s.region, s.group_name, s.tags, s.hidden, s.expires_at, \
          s.traffic_limit, s.traffic_limit_type, s.price, s.billing_cycle, s.currency, \
          s.auto_renewal, s.last_ip, s.ip_v4, s.ip_v6, s.network_interface, s.reset_day, s.reset_timezone, \
          s.report_interval, s.collect_interval, s.rx_correction, s.tx_correction, \
          s.agent_mirror, s.agent_remote_control, s.offline_notify_disabled, s.auto_update, \
-         l.latest_json, \
+         l.latest_timestamp, l.latest_json, \
          (SELECT value FROM settings WHERE key='offline_threshold_seconds') AS offline_threshold \
          FROM servers s LEFT JOIN server_latest_state l ON l.server_id=s.id \
-         WHERE s.hidden=0 ORDER BY s.sort_order, s.created_at"
-    };
-    let rows = sqlx::query(statement).fetch_all(db.pool()).await?;
+         {filter}ORDER BY s.sort_order, s.created_at"
+    );
+    let rows = sqlx::query(sqlx::AssertSqlSafe(statement.as_str()))
+        .fetch_all(db.pool())
+        .await?;
     let latency = latest_latency_map(db, live).await?;
     rows.into_iter()
         .map(|row| {
             let id: String = row.try_get("id")?;
-            let latest_json: Option<String> = row.try_get("latest_json")?;
-            let persisted_report = latest_json
-                .as_deref()
-                .filter(|value| !value.is_empty() && *value != "{}")
-                .and_then(|value| serde_json::from_str::<AgentReport>(value).ok());
-            let report = live
+            let persisted_timestamp: Option<i64> = row.try_get("latest_timestamp")?;
+            let live_report = live
                 .get(&id)
-                .filter(|current| {
-                    current.timestamp
-                        >= persisted_report
-                            .as_ref()
-                            .map_or(0, |report| report.timestamp)
-                })
-                .or(persisted_report.as_ref());
+                .filter(|current| current.timestamp >= persisted_timestamp.unwrap_or(0));
+            let persisted_report = if live_report.is_some() {
+                None
+            } else {
+                let latest_json: Option<String> = row.try_get("latest_json")?;
+                latest_json
+                    .as_deref()
+                    .filter(|value| !value.is_empty() && *value != "{}")
+                    .and_then(|value| serde_json::from_str::<AgentReport>(value).ok())
+            };
+            let report = live_report.or(persisted_report.as_ref());
             let value = |read: fn(&AgentReport) -> f64| report.map(read);
             let integer = |read: fn(&AgentReport) -> i64| report.map(read);
             let text = |read: fn(&AgentReport) -> &String| report.as_ref().map(|r| read(r).clone());
@@ -287,11 +284,7 @@ pub async fn create_server(db: &Database, input: &ServerInput) -> Result<(String
 
 pub async fn update_server(db: &Database, id: &str, input: &ServerInput) -> Result<bool> {
     let timestamp = now();
-    let mut transaction = if db.is_postgres() {
-        db.pool().begin().await?
-    } else {
-        db.pool().begin_with("BEGIN IMMEDIATE").await?
-    };
+    let mut transaction = db.begin_write().await?;
     let previous = sqlx::query(db.sql(if db.is_postgres() {
         "SELECT rx_correction, tx_correction FROM servers WHERE id=? FOR UPDATE"
     } else {
@@ -437,11 +430,7 @@ pub async fn agent_install_token(db: &Database, id: &str) -> Result<Option<Strin
     let token = auth::random_token(32);
     // The existence check and the insert share one transaction so a server
     // deleted in between cannot turn a missing node into a foreign-key 500.
-    let mut transaction = if db.is_postgres() {
-        db.pool().begin().await?
-    } else {
-        db.pool().begin_with("BEGIN IMMEDIATE").await?
-    };
+    let mut transaction = db.begin_write().await?;
     let exists = sqlx::query_scalar::<_, String>(db.sql(if db.is_postgres() {
         "SELECT id FROM servers WHERE id=? FOR UPDATE"
     } else {
@@ -470,11 +459,7 @@ pub async fn agent_install_token(db: &Database, id: &str) -> Result<Option<Strin
 /// alias in one transaction. Generating an installation command does not rotate.
 pub async fn rotate_agent_token(db: &Database, id: &str) -> Result<Option<String>> {
     let token = auth::random_token(32);
-    let mut transaction = if db.is_postgres() {
-        db.pool().begin().await?
-    } else {
-        db.pool().begin_with("BEGIN IMMEDIATE").await?
-    };
+    let mut transaction = db.begin_write().await?;
     let result = sqlx::query(db.sql("UPDATE servers SET token_hash=?, updated_at=? WHERE id=?"))
         .bind(auth::token_hash(&token))
         .bind(now())
@@ -504,11 +489,16 @@ pub async fn server_name(db: &Database, id: &str) -> Result<Option<String>> {
 
 pub async fn agent_identity(db: &Database, token: &str) -> Result<Option<AgentIdentity>> {
     let token_hash = auth::token_hash(token);
+    // Use UNION ALL so SQLite and PostgreSQL hit both `servers(token_hash)` and
+    // `server_install_tokens(token_hash)` primary/unique indexes instead of scanning `servers`.
     let row = sqlx::query(db.sql(
         "SELECT id, hidden, report_interval, reset_day, reset_timezone, rx_correction, \
-         tx_correction FROM servers WHERE token_hash=? OR EXISTS (\
-         SELECT 1 FROM server_install_tokens WHERE server_id=servers.id AND token_hash=?\
-         )",
+         tx_correction FROM servers WHERE token_hash=? \
+         UNION ALL \
+         SELECT s.id, s.hidden, s.report_interval, s.reset_day, s.reset_timezone, s.rx_correction, \
+         s.tx_correction FROM server_install_tokens t \
+         JOIN servers s ON s.id=t.server_id WHERE t.token_hash=? \
+         LIMIT 1",
     ))
     .bind(&token_hash)
     .bind(&token_hash)

@@ -4,6 +4,7 @@ use crate::middleware::AuthenticatedUser;
 use crate::models::{
     Enable2FaRequest, LoginRequest, TotpSetupResponse, TotpStatusResponse, TurnstileVerifyRequest,
 };
+use crate::security::rate_limit_ip_key;
 use axum::Json;
 use axum::extract::{ConnectInfo, Extension, Path, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header::SET_COOKIE, header::USER_AGENT};
@@ -24,16 +25,14 @@ pub async fn login(
     Json(input): Json<LoginRequest>,
 ) -> Result<Response, ApiResponse> {
     let client_ip = client_ip(&headers, peer, &state.config.trusted_proxies);
-    if let Some(seconds) = state.login_attempts.retry_after(&client_ip) {
-        return Err(ApiResponse::throttled(
-            format!("登录尝试过多，请在 {seconds} 秒后重试"),
-            seconds,
-        ));
-    }
+    let ip_key = rate_limit_ip_key(&client_ip);
+    let attempt = state.login_attempts.begin(&ip_key).map_err(|seconds| {
+        ApiResponse::throttled(format!("登录尝试过多，请在 {seconds} 秒后重试"), seconds)
+    })?;
     if input.username.trim().is_empty()
         || !crate::auth::valid_password_derived(&input.password_derived)
     {
-        state.login_attempts.record_failure(&client_ip);
+        attempt.record_failure();
         return Err(ApiResponse::bad_request("请输入用户名和密码"));
     }
     let settings = crate::db::load_settings(&state.db)
@@ -52,26 +51,20 @@ pub async fn login(
         )
         .await;
         if !valid {
-            state.login_attempts.record_failure(&client_ip);
+            attempt.record_failure();
             return Err(ApiResponse::forbidden("Cloudflare 人机验证失败，请重试"));
         }
     }
     let username_valid = secure_eq(input.username.trim(), settings.admin_username.trim());
-    let password_derived = input.password_derived.clone();
-    let password_hash = settings.admin_password_hash.clone();
-    let permit = Arc::clone(&state.password_verifications)
-        .try_acquire_owned()
-        .map_err(|_| {
-            ApiResponse::error(StatusCode::TOO_MANY_REQUESTS, "登录验证繁忙，请稍后重试")
-        })?;
-    let password_valid = tokio::task::spawn_blocking(move || {
-        let _permit = permit;
-        crate::auth::verify_password(&password_derived, &password_hash)
-    })
-    .await
-    .map_err(ApiResponse::internal)?;
+    let password_valid = verify_password_blocking(
+        &state,
+        input.password_derived.clone(),
+        settings.admin_password_hash.clone(),
+        "登录验证繁忙，请稍后重试",
+    )
+    .await?;
     if !username_valid || !password_valid {
-        state.login_attempts.record_failure(&client_ip);
+        attempt.record_failure();
         return Err(ApiResponse::unauthorized("用户名或密码错误"));
     }
     if let Some((secret, enabled)) =
@@ -89,11 +82,11 @@ pub async fn login(
         if !crate::totp::verify_totp(&secret, input.totp_code.trim())
             .map_err(ApiResponse::internal)?
         {
-            state.login_attempts.record_failure(&client_ip);
+            attempt.record_failure();
             return Err(ApiResponse::unauthorized("两步验证码错误"));
         }
     }
-    state.login_attempts.clear(&client_ip);
+    attempt.clear();
     let token = crate::db::create_session(
         &state.db,
         &settings.admin_username,
@@ -177,12 +170,13 @@ pub async fn verify_turnstile(
     // This endpoint is public and each call triggers an outbound request to
     // Cloudflare, so rate-limit per IP to stop it being used as an amplifier.
     let client_ip = client_ip(&headers, peer, &state.config.trusted_proxies);
-    if let Some(seconds) = state.turnstile_attempts.retry_after(&client_ip) {
-        return Err(ApiResponse::throttled(
+    let ip_key = rate_limit_ip_key(&client_ip);
+    let attempt = state.turnstile_attempts.begin(&ip_key).map_err(|seconds| {
+        ApiResponse::throttled(
             format!("人机验证尝试过多，请在 {seconds} 秒后重试"),
             seconds,
-        ));
-    }
+        )
+    })?;
     let settings = crate::db::load_settings(&state.db)
         .await
         .map_err(ApiResponse::internal)?;
@@ -200,10 +194,10 @@ pub async fn verify_turnstile(
     )
     .await
     {
-        state.turnstile_attempts.record_failure(&client_ip);
+        attempt.record_failure();
         return Err(ApiResponse::forbidden("Cloudflare 人机验证失败，请重试"));
     }
-    state.turnstile_attempts.clear(&client_ip);
+    attempt.clear();
     let proof = crate::db::create_dashboard_proof(&state.db)
         .await
         .map_err(ApiResponse::internal)?;
@@ -266,21 +260,21 @@ pub async fn enable_2fa(
     Extension(user): Extension<AuthenticatedUser>,
     Json(input): Json<Enable2FaRequest>,
 ) -> Result<Response, ApiResponse> {
-    if let Some(seconds) = state.sensitive_attempts.retry_after(&user.session_id) {
-        return Err(ApiResponse::throttled(
-            format!("验证码尝试过多，请在 {seconds} 秒后重试"),
-            seconds,
-        ));
-    }
+    let attempt = state
+        .sensitive_attempts
+        .begin(&user.username)
+        .map_err(|seconds| {
+            ApiResponse::throttled(format!("验证码尝试过多，请在 {seconds} 秒后重试"), seconds)
+        })?;
     let (secret, _) = crate::db::queries::get_totp_secret(&state.db, &user.username)
         .await
         .map_err(ApiResponse::internal)?
         .ok_or_else(|| ApiResponse::bad_request("请先生成两步验证密钥"))?;
     if !crate::totp::verify_totp(&secret, input.totp_code.trim()).map_err(ApiResponse::internal)? {
-        state.sensitive_attempts.record_failure(&user.session_id);
+        attempt.record_failure();
         return Err(ApiResponse::unprocessable("两步验证码错误"));
     }
-    state.sensitive_attempts.clear(&user.session_id);
+    attempt.clear();
     crate::db::queries::set_totp_enabled(&state.db, &user.username, true)
         .await
         .map_err(ApiResponse::internal)?;
@@ -299,21 +293,54 @@ pub async fn disable_2fa(
     if !enabled {
         return Ok(StatusCode::NO_CONTENT.into_response());
     }
-    if let Some(seconds) = state.sensitive_attempts.retry_after(&user.session_id) {
-        return Err(ApiResponse::error(
-            StatusCode::TOO_MANY_REQUESTS,
-            format!("验证码尝试过多，请在 {seconds} 秒后重试"),
-        ));
-    }
+    let attempt = state
+        .sensitive_attempts
+        .begin(&user.username)
+        .map_err(|seconds| {
+            ApiResponse::throttled(format!("验证码尝试过多，请在 {seconds} 秒后重试"), seconds)
+        })?;
     if !crate::totp::verify_totp(&secret, input.totp_code.trim()).map_err(ApiResponse::internal)? {
-        state.sensitive_attempts.record_failure(&user.session_id);
+        attempt.record_failure();
         return Err(ApiResponse::unprocessable("两步验证码错误"));
     }
-    state.sensitive_attempts.clear(&user.session_id);
+    attempt.clear();
     crate::db::queries::set_totp_enabled(&state.db, &user.username, false)
         .await
         .map_err(ApiResponse::internal)?;
     Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+pub(crate) async fn hash_password_blocking(
+    state: &AppState,
+    password_derived: String,
+) -> Result<String, ApiResponse> {
+    let permit = Arc::clone(&state.password_verifications)
+        .try_acquire_owned()
+        .map_err(|_| ApiResponse::throttled("密码验证繁忙，请稍后重试", 1))?;
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        crate::auth::hash_password(&password_derived)
+    })
+    .await
+    .map_err(ApiResponse::internal)?
+    .map_err(ApiResponse::internal)
+}
+
+async fn verify_password_blocking(
+    state: &AppState,
+    password_derived: String,
+    password_hash: String,
+    busy_message: &'static str,
+) -> Result<bool, ApiResponse> {
+    let permit = Arc::clone(&state.password_verifications)
+        .try_acquire_owned()
+        .map_err(|_| ApiResponse::throttled(busy_message, 1))?;
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        crate::auth::verify_password(&password_derived, &password_hash)
+    })
+    .await
+    .map_err(ApiResponse::internal)
 }
 
 pub(crate) async fn require_sensitive_auth(
@@ -324,12 +351,12 @@ pub(crate) async fn require_sensitive_auth(
 ) -> Result<(), ApiResponse> {
     let totp_code = totp_code.trim();
     let password_derived = password_derived.trim();
-    if let Some(seconds) = state.sensitive_attempts.retry_after(&user.session_id) {
-        return Err(ApiResponse::throttled(
-            format!("验证尝试过多，请在 {seconds} 秒后重试"),
-            seconds,
-        ));
-    }
+    let attempt = state
+        .sensitive_attempts
+        .begin(&user.username)
+        .map_err(|seconds| {
+            ApiResponse::throttled(format!("验证尝试过多，请在 {seconds} 秒后重试"), seconds)
+        })?;
 
     let settings = crate::db::load_settings(&state.db)
         .await
@@ -339,36 +366,28 @@ pub(crate) async fn require_sensitive_auth(
         .map_err(ApiResponse::internal)?;
     let totp_enabled = totp.as_ref().is_some_and(|(_, enabled)| *enabled);
     let valid = if let Some((secret, true)) = totp {
-        totp_code.len() == 6
-            && totp_code.bytes().all(|byte| byte.is_ascii_digit())
-            && crate::totp::verify_totp(&secret, totp_code).map_err(ApiResponse::internal)?
+        crate::totp::verify_totp(&secret, totp_code).map_err(ApiResponse::internal)?
     } else if crate::auth::valid_password_derived(password_derived) {
-        let password_derived = password_derived.to_string();
-        let password_hash = settings.admin_password_hash;
-        let permit = Arc::clone(&state.password_verifications)
-            .try_acquire_owned()
-            .map_err(|_| {
-                ApiResponse::error(StatusCode::TOO_MANY_REQUESTS, "密码验证繁忙，请稍后重试")
-            })?;
-        tokio::task::spawn_blocking(move || {
-            let _permit = permit;
-            crate::auth::verify_password(&password_derived, &password_hash)
-        })
-        .await
-        .map_err(ApiResponse::internal)?
+        verify_password_blocking(
+            state,
+            password_derived.to_string(),
+            settings.admin_password_hash,
+            "密码验证繁忙，请稍后重试",
+        )
+        .await?
     } else {
         false
     };
 
     if !valid {
-        state.sensitive_attempts.record_failure(&user.session_id);
+        attempt.record_failure();
         return Err(ApiResponse::unprocessable(if totp_enabled {
             "两步验证码错误"
         } else {
             "当前密码错误"
         }));
     }
-    state.sensitive_attempts.clear(&user.session_id);
+    attempt.clear();
     Ok(())
 }
 

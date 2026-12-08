@@ -121,6 +121,7 @@ pub(crate) async fn replace_alert_servers(
             groups.join(",")
         );
         sqlx::query_with(AssertSqlSafe(sql), arguments)
+            .persistent(false)
             .execute(&mut **transaction)
             .await?;
     }
@@ -146,12 +147,21 @@ pub async fn evaluate_resource_rules(
     db: &Database,
     server_id: &str,
 ) -> Result<Vec<ResourceAlertEvaluation>> {
-    let report_interval =
-        sqlx::query_scalar::<_, i64>(db.sql("SELECT report_interval FROM servers WHERE id=?"))
+    let (report_interval, collect_interval) =
+        sqlx::query(db.sql("SELECT report_interval, collect_interval FROM servers WHERE id=?"))
             .bind(server_id)
             .fetch_optional(db.pool())
             .await?
-            .unwrap_or(60);
+            .map(|row| {
+                Ok::<(i64, i64), sqlx::Error>((
+                    row.try_get("report_interval")?,
+                    row.try_get("collect_interval")?,
+                ))
+            })
+            .transpose()?
+            .unwrap_or((60, nodeflare_telemetry::MIN_UPLOAD_INTERVAL as i64));
+    let collect_interval =
+        collect_interval.clamp(nodeflare_telemetry::MIN_UPLOAD_INTERVAL as i64, 60);
     // Load only the rules that apply to this server instead of the full rule
     // table plus every assignment row on every evaluation pass; this runs per
     // persisted batch, so the previous full scan scaled badly with fleet size.
@@ -190,11 +200,14 @@ pub async fn evaluate_resource_rules(
             "SELECT MIN(first_timestamp) AS first_timestamp, \
              MAX(last_timestamp) AS last_timestamp, \
              SUM(({average_expression}) * sample_count) / NULLIF(SUM(sample_count), 0) AS average_value, \
-             MIN({minimum_expression}) AS minimum_value, COUNT(*) AS sample_count \
+             MIN({minimum_expression}) AS minimum_value, \
+             COUNT(*) AS bucket_count, \
+             CAST(COALESCE(SUM(sample_count), 0) AS BIGINT) AS total_samples \
              FROM metric_history WHERE {filter}"
         );
         let current = now();
-        let since = current - rule.duration_minutes * 60;
+        let window_seconds = rule.duration_minutes * 60;
+        let since = current - window_seconds;
         let row = sqlx::query(sqlx::AssertSqlSafe(query.as_str()))
             .bind(server_id)
             .bind(since - 3600)
@@ -203,7 +216,8 @@ pub async fn evaluate_resource_rules(
             .await?;
         let first: Option<i64> = row.try_get("first_timestamp")?;
         let last: Option<i64> = row.try_get("last_timestamp")?;
-        let count: i64 = row.try_get("sample_count")?;
+        let count: i64 = row.try_get("bucket_count")?;
+        let total_samples: i64 = row.try_get("total_samples")?;
         let average: Option<f64> = row.try_get("average_value")?;
         let minimum: Option<f64> = row.try_get("minimum_value")?;
         let value = if rule.aggregation == "continuous" {
@@ -211,9 +225,17 @@ pub async fn evaluate_resource_rules(
         } else {
             average.unwrap_or_default()
         };
+        // Account for the node's configured collect_interval (up to 60s) at the
+        // window start and require enough samples so a long mid-window outage
+        // cannot satisfy a continuous rule with just two endpoint samples.
+        let start_tolerance = collect_interval.max(5);
+        let end_tolerance = report_interval.max(collect_interval) + 5;
+        let expected_samples = (window_seconds / collect_interval).max(1);
+        let min_samples = (expected_samples / 2).max(1);
         let covered = count > 0
-            && first.is_some_and(|first| first <= since + 5)
-            && last.is_some_and(|last| last >= current - report_interval - 5);
+            && total_samples >= min_samples
+            && first.is_some_and(|first| first <= since + start_tolerance)
+            && last.is_some_and(|last| last >= current - end_tolerance);
         evaluations.push(ResourceAlertEvaluation {
             triggered: covered && value >= rule.threshold,
             rule,
@@ -239,11 +261,7 @@ pub struct AlertNotification<'a> {
 }
 
 pub async fn record_alert(db: &Database, observation: AlertObservation<'_>) -> Result<()> {
-    let mut transaction = if db.is_postgres() {
-        db.pool().begin().await?
-    } else {
-        db.pool().begin_with("BEGIN IMMEDIATE").await?
-    };
+    let mut transaction = db.begin_write().await?;
     let timestamp = now();
     sqlx::query(db.sql(
         "INSERT INTO alert_states(state_key, server_id, rule_id, active, updated_at) \

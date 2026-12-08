@@ -232,13 +232,13 @@ pub async fn history(db: &Database, server_id: &str, hours: i64) -> Result<Vec<H
     let since = now() - hours * 3600;
     let rows = sqlx::query(db.sql(
         "SELECT bucket_timestamp, SUM(cpu * sample_count) / SUM(sample_count) AS cpu, \
-         MIN(cpu_min) AS cpu_min, MAX(cpu_max) AS cpu_max, \
+         MIN(COALESCE(cpu_min, cpu)) AS cpu_min, MAX(COALESCE(cpu_max, cpu)) AS cpu_max, \
          CAST(SUM(sample_count) AS BIGINT) AS sample_count, \
          SUM(load1 * sample_count) / SUM(sample_count) AS load1, \
          SUM(load5 * sample_count) / SUM(sample_count) AS load5, \
          SUM(load15 * sample_count) / SUM(sample_count) AS load15, \
          SUM(CAST(mem_used AS DOUBLE PRECISION) * sample_count) / SUM(sample_count) AS mem_used, \
-         MAX(mem_used_max) AS mem_used_max, \
+         MAX(COALESCE(mem_used_max, mem_used)) AS mem_used_max, \
          MAX(mem_total) AS mem_total, \
          SUM(CAST(swap_used AS DOUBLE PRECISION) * sample_count) / SUM(sample_count) AS swap_used, \
          MAX(swap_total) AS swap_total, \

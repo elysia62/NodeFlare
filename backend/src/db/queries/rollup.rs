@@ -184,11 +184,7 @@ async fn compact_bucket(
     // Use the same lock order as ingestion. Insert the summary and remove the
     // source rows in one transaction, so interruption/retries cannot lose or
     // double-count samples. A competing maintenance pass simply replaces it.
-    let mut transaction = if db.is_postgres() {
-        db.pool().begin().await?
-    } else {
-        db.pool().begin_with("BEGIN IMMEDIATE").await?
-    };
+    let mut transaction = db.begin_write().await?;
     if db.is_postgres() {
         let exists = sqlx::query("SELECT id FROM servers WHERE id=$1 FOR UPDATE")
             .bind(server_id)
@@ -287,7 +283,10 @@ fn metric_rollup_sql(db: &Database) -> String {
     }
     for (column, expression) in [
         ("sample_count", "CAST(SUM(sample_count) AS BIGINT)"),
-        ("first_timestamp", "MIN(first_timestamp)"),
+        (
+            "first_timestamp",
+            "COALESCE(MIN(NULLIF(first_timestamp,0)),MIN(timestamp))",
+        ),
         ("cpu_min", "MIN(COALESCE(cpu_min,cpu))"),
         ("cpu_max", "MAX(COALESCE(cpu_max,cpu))"),
         ("mem_used_max", "MAX(COALESCE(mem_used_max,mem_used))"),

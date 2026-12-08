@@ -229,11 +229,28 @@ async fn theme_file(
     }
 }
 
+const LOCAL_ASSET_MAX_BYTES: u64 = 32 * 1024 * 1024;
+
 async fn local_file(root: &Path, relative: &str, cache: bool, validators: &[&str]) -> Response {
     let Some(path) = safe_join(root, relative) else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    match tokio::fs::read(&path).await {
+    let Ok(metadata) = tokio::fs::metadata(&path).await else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    if !metadata.is_file() || metadata.len() > LOCAL_ASSET_MAX_BYTES {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let (Ok(canonical_root), Ok(canonical_path)) = (
+        tokio::fs::canonicalize(root).await,
+        tokio::fs::canonicalize(&path).await,
+    ) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    if !canonical_path.starts_with(&canonical_root) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    match tokio::fs::read(&canonical_path).await {
         Ok(body) => {
             let mut response = response(body, crate::mime::content_type(&path), cache, validators);
             if cache && fingerprinted_asset(relative) {
@@ -324,10 +341,6 @@ fn response(body: Vec<u8>, content_type: &str, cache: bool, validators: &[&str])
             .headers_mut()
             .insert(header::VARY, HeaderValue::from_static("accept-encoding"));
     }
-    response.headers_mut().insert(
-        header::X_CONTENT_TYPE_OPTIONS,
-        HeaderValue::from_static("nosniff"),
-    );
     response.headers_mut().insert(
         header::CACHE_CONTROL,
         HeaderValue::from_static(if cache {

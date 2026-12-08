@@ -63,7 +63,18 @@ pub fn is_public_probe_ip(address: IpAddr) -> bool {
             if let Some(mapped) = address.to_ipv4_mapped() {
                 return is_public_probe_ip(IpAddr::V4(mapped));
             }
-            address.segments()[0] & 0xe000 == 0x2000
+            let segments = address.segments();
+            // Global unicast (2000::/3) minus special-use allocations (documentation,
+            // Teredo, benchmarking, ORCHID/ORCHIDv2, and 6to4 which embeds arbitrary IPv4).
+            let global_unicast = segments[0] & 0xe000 == 0x2000;
+            let special_use = (segments[0] == 0x2001
+                && (segments[1] == 0x0db8
+                    || segments[1] == 0x0000
+                    || (segments[1] == 0x0002 && segments[2] == 0x0000)
+                    || (segments[1] & 0xfff0) == 0x0010
+                    || (segments[1] & 0xfff0) == 0x0020))
+                || segments[0] == 0x2002;
+            global_unicast && !special_use
         }
     }
 }
@@ -93,5 +104,19 @@ mod tests {
         for target in ["example.com", "www.Example.COM", "1.1.1.1", "8.8.8.8"] {
             assert!(valid_probe_host(target), "{target}");
         }
+        for special_v6 in [
+            "2001:db8::1",
+            "2001::1",
+            "2001:2::1",
+            "2001:10::1",
+            "2001:20::1",
+            "2002:7f00:1::1",
+            "::ffff:127.0.0.1",
+            "fe80::1",
+        ] {
+            let ip: IpAddr = special_v6.parse().unwrap();
+            assert!(!is_public_probe_ip(ip), "{special_v6} should not be public");
+        }
+        assert!(is_public_probe_ip("2606:4700:4700::1111".parse().unwrap()));
     }
 }

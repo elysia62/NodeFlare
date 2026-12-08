@@ -98,14 +98,13 @@ pub async fn bootstrap(
             exchange_rates: None,
         }));
     }
-    let live = state.live_reports.read().await;
+    let live = state.live_reports.read().await.clone();
     let servers = crate::db::queries::list_servers_with_live(&state.db, false, &live)
         .await
         .map_err(ApiResponse::internal)?
         .into_iter()
         .map(public_server)
         .collect();
-    drop(live);
     let exchange_rates = crate::exchange::current(&state.db)
         .await
         .map_err(ApiResponse::internal)?;
@@ -126,8 +125,14 @@ pub async fn favicon(State(state): State<Arc<AppState>>) -> Result<Response, Api
         "/logo.svg".to_string()
     } else {
         url::Url::parse(logo_url)
-            .map_err(ApiResponse::internal)?
-            .to_string()
+            .ok()
+            .filter(|url| {
+                url.scheme() == "https"
+                    && url.host_str().is_some()
+                    && url.username().is_empty()
+                    && url.password().is_none()
+            })
+            .map_or_else(|| "/logo.svg".to_string(), |url| url.to_string())
     };
     Ok(Redirect::temporary(&target).into_response())
 }
@@ -182,7 +187,8 @@ fn limit_history_requests(
     server_id: &str,
 ) -> Result<(), ApiResponse> {
     let client_ip = super::client_ip(headers, peer, &state.config.trusted_proxies);
-    match state.public_history_requests.check(&client_ip, server_id) {
+    let ip_key = crate::security::rate_limit_ip_key(&client_ip);
+    match state.public_history_requests.check(&ip_key, server_id) {
         Ok(()) => Ok(()),
         Err(seconds) => Err(ApiResponse::throttled(
             format!("请求过于频繁，请在 {seconds} 秒后重试"),

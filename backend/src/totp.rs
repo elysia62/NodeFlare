@@ -18,14 +18,22 @@ pub fn verify_totp(secret: &str, code: &str) -> Result<bool> {
 }
 
 fn verify_totp_at(secret: &str, code: &str, now: u64) -> Result<bool> {
+    if code.len() != TOTP_DIGITS as usize || !code.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Ok(false);
+    }
     let secret_bytes = data_encoding::BASE32_NOPAD
         .decode(secret.as_bytes())
         .map_err(|e| anyhow!("Invalid base32 secret: {}", e))?;
 
     for offset in [-1i64, 0, 1] {
-        let time = (now as i64 + offset * TOTP_STEP as i64) as u64;
+        let time = (now as i64 + offset * TOTP_STEP as i64).max(0) as u64;
         let expected = totp_custom::<Sha1>(TOTP_STEP, TOTP_DIGITS, &secret_bytes, time);
-        if code == expected {
+        let diff = expected
+            .as_bytes()
+            .iter()
+            .zip(code.as_bytes())
+            .fold(0u8, |acc, (left, right)| acc | (left ^ right));
+        if diff == 0 {
             return Ok(true);
         }
     }

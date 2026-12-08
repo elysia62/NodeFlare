@@ -99,11 +99,7 @@ pub async fn set_active_theme(db: &Database, id: &str) -> Result<bool> {
 pub async fn delete_theme(db: &Database, id: &str) -> Result<bool> {
     // Deleting the theme and resetting active_theme_id must be atomic; a failure
     // between them would leave the active theme pointing at a deleted row.
-    let mut transaction = if db.is_postgres() {
-        db.pool().begin().await?
-    } else {
-        db.pool().begin_with("BEGIN IMMEDIATE").await?
-    };
+    let mut transaction = db.begin_write().await?;
     let result = sqlx::query(db.sql("DELETE FROM themes WHERE id=?"))
         .bind(id)
         .execute(&mut *transaction)

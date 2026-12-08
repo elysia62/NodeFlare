@@ -22,6 +22,7 @@ impl AgentIngest {
 pub struct AgentBuffer {
     pending: Vec<AgentReport>,
     pending_bytes: usize,
+    oldest_received_at: Option<i64>,
     received_through: i64,
     persisted_through: i64,
     traffic: TrafficState,
@@ -40,6 +41,7 @@ impl AgentBuffer {
         Ok(Self {
             pending: Vec::new(),
             pending_bytes: 0,
+            oldest_received_at: None,
             received_through: traffic.timestamp,
             persisted_through: traffic.timestamp,
             traffic,
@@ -77,7 +79,8 @@ impl AgentBuffer {
         reports.dedup_by_key(|report| report.timestamp);
         reports.retain(|report| report.timestamp > self.received_through);
         let bytes = reports.iter().try_fold(0_usize, |size, report| {
-            serde_json::to_vec(report).map(|encoded| size.saturating_add(encoded.len()))
+            nodeflare_telemetry::serialized_json_len(report)
+                .map(|length| size.saturating_add(length))
         })?;
         ensure!(bytes <= MAX_BATCH_BYTES, "telemetry batch is too large");
         let mut acknowledgement = None;
@@ -101,6 +104,9 @@ impl AgentBuffer {
         let mut latest = samples.last().cloned();
         if let Some(latest) = &mut latest {
             latest.latency_results = latency;
+        }
+        if !reports.is_empty() && self.oldest_received_at.is_none() {
+            self.oldest_received_at = Some(current);
         }
         self.pending.extend(reports);
         self.pending_bytes = self.pending_bytes.saturating_add(bytes);
@@ -130,11 +136,20 @@ impl AgentBuffer {
             });
         };
         let batch_id = format!("{}:{}", first.timestamp, self.received_through);
-        let result =
-            queries::save_agent_batch(db, identity, &batch_id, &self.pending, remote_ip).await?;
+        let validation_now = self.oldest_received_at.unwrap_or_else(now);
+        let result = queries::save_agent_batch_at(
+            db,
+            identity,
+            &batch_id,
+            &self.pending,
+            remote_ip,
+            validation_now,
+        )
+        .await?;
         self.persisted_through = result.persisted_through;
         self.pending.clear();
         self.pending_bytes = 0;
+        self.oldest_received_at = None;
         Ok(result)
     }
 }

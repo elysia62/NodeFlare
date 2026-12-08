@@ -386,9 +386,12 @@ async fn export(
 
         let sql = format!("SELECT * FROM {table}");
         let mut rows = sqlx::query(AssertSqlSafe(sql)).fetch(&mut *transaction);
+        let mut line_buffer = Vec::with_capacity(4096);
         while let Some(row) = rows.try_next().await? {
-            serde_json::to_writer(&mut writer, &row_values(&row, columns)?)?;
-            writer.write_all(b"\n")?;
+            line_buffer.clear();
+            serde_json::to_writer(&mut line_buffer, &row_values(&row, columns)?)?;
+            line_buffer.push(b'\n');
+            writer.write_all(&line_buffer)?;
         }
         drop(rows);
         tracing::debug!(table, index, "database backup table exported");
@@ -412,10 +415,15 @@ async fn export(
     }
     let mut file = writer.finish()?;
     let size = file.metadata()?.len();
-    if theme_dir.is_some() {
+    let enforce_size_limits = theme_dir.is_some();
+    if enforce_size_limits {
         validate_backup_size(size, 0)?;
     }
-    validate_archive(&mut ZipArchive::new(&mut file)?, tables)?;
+    validate_archive(
+        &mut ZipArchive::new(&mut file)?,
+        tables,
+        enforce_size_limits,
+    )?;
     file.seek(SeekFrom::Start(0))?;
     Ok(DatabaseArchive {
         file,
@@ -437,6 +445,7 @@ pub async fn export_archive(db: &Database, theme_dir: &Path) -> Result<DatabaseA
 fn validate_archive<R: Read + Seek>(
     archive: &mut ZipArchive<R>,
     tables: &[&str],
+    enforce_size_limits: bool,
 ) -> Result<BackupManifest> {
     if archive.is_empty() || archive.len() > DATABASE_BACKUP_MAX_ENTRIES {
         bail!("备份 ZIP 文件条目数量无效");
@@ -496,7 +505,9 @@ fn validate_archive<R: Read + Seek>(
         extracted_bytes = extracted_bytes
             .checked_add(entry.size())
             .context("备份 ZIP 解压大小溢出")?;
-        validate_backup_size(0, extracted_bytes)?;
+        if enforce_size_limits {
+            validate_backup_size(0, extracted_bytes)?;
+        }
     }
     if seen != expected {
         bail!("备份 ZIP 缺少必要文件");
@@ -581,6 +592,7 @@ async fn insert_rows(
         placeholders.join(",")
     );
     sqlx::query_with(AssertSqlSafe(sql), arguments)
+        .persistent(false)
         .execute(&mut **transaction)
         .await?;
     Ok(())
@@ -852,7 +864,7 @@ async fn restore<R: Read + Seek + Send>(
     tables: &[&str],
 ) -> Result<usize> {
     let mut archive = ZipArchive::new(source).context("文件不是有效的 ZIP")?;
-    let manifest = validate_archive(&mut archive, tables)?;
+    let manifest = validate_archive(&mut archive, tables, theme_dir.is_some())?;
     let staged_themes = match theme_dir {
         Some(theme_dir) => Some(extract_theme_files(&mut archive, &manifest, theme_dir)?),
         None if manifest.theme_files.is_empty() => None,
@@ -903,6 +915,55 @@ async fn restore<R: Read + Seek + Send>(
     )
     .execute(&mut *transaction)
     .await?;
+    // Backups exported prior to migration 03 stored a single `notification_webhook`
+    // row. Promote it to `notification_webhook/<preset>` because `_sqlx_migrations`
+    // already marks migration 03 as applied on the target database.
+    if let Some(legacy_webhook) = sqlx::query_scalar::<_, String>(
+        "SELECT value FROM settings WHERE key='notification_webhook'",
+    )
+    .fetch_optional(&mut *transaction)
+    .await?
+    {
+        let parsed: Value =
+            serde_json::from_str(&legacy_webhook).context("备份包含无效的旧版 Webhook 配置")?;
+        let preset = parsed
+            .get("preset")
+            .and_then(Value::as_str)
+            .filter(|value| {
+                matches!(
+                    *value,
+                    "custom"
+                        | "bark"
+                        | "discord"
+                        | "slack"
+                        | "wecom"
+                        | "dingtalk"
+                        | "feishu"
+                        | "ntfy"
+                        | "gotify"
+                )
+            })
+            .unwrap_or("custom");
+        sqlx::query(
+            db.sql("INSERT INTO settings(key,value) VALUES (?,?) ON CONFLICT(key) DO NOTHING"),
+        )
+        .bind(format!("notification_webhook/{preset}"))
+        .bind(&legacy_webhook)
+        .execute(&mut *transaction)
+        .await?;
+        sqlx::query("DELETE FROM settings WHERE key='notification_webhook'")
+            .execute(&mut *transaction)
+            .await?;
+    }
+    let webhook_rows =
+        sqlx::query("SELECT key, value FROM settings WHERE key LIKE 'notification_webhook/%'")
+            .fetch_all(&mut *transaction)
+            .await?;
+    for row in webhook_rows {
+        let value: String = row.try_get("value")?;
+        serde_json::from_str::<crate::models::WebhookSettingsInput>(&value)
+            .context("备份包含无效的 Webhook 配置")?;
+    }
     let required_settings = sqlx::query_scalar::<_, i64>(
         "SELECT COUNT(*) FROM settings WHERE key IN \
          ('admin_username','admin_password_hash','password_client_salt','password_scheme')",
@@ -911,6 +972,13 @@ async fn restore<R: Read + Seek + Send>(
     .await?;
     if required_settings != 4 {
         bail!("备份缺少管理员登录设置");
+    }
+    let password_scheme =
+        sqlx::query_scalar::<_, String>("SELECT value FROM settings WHERE key='password_scheme'")
+            .fetch_optional(&mut *transaction)
+            .await?;
+    if password_scheme.as_deref() != Some(crate::db::PASSWORD_SCHEME) {
+        bail!("备份包含不受支持的密码格式");
     }
     if let Some(staged) = staged_themes.as_ref() {
         validate_restored_themes(db, &mut transaction, staged).await?;
@@ -1271,6 +1339,7 @@ mod tests {
         let manifest = validate_archive(
             &mut ZipArchive::new(&mut exported.file).unwrap(),
             BACKUP_TABLES,
+            true,
         )
         .unwrap();
         assert_eq!(manifest.version, 2);

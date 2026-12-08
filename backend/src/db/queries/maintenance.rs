@@ -17,10 +17,10 @@ const CLEANUP_STATEMENTS: [&str; 4] = [
        SELECT task_id, server_id, timestamp FROM latency_results WHERE \
        timestamp<? AND COALESCE(last_timestamp,timestamp)<? \
        ORDER BY timestamp LIMIT ?)",
-    "DELETE FROM remote_tasks WHERE status IN ('success','failed') AND id IN ( \
+    "DELETE FROM remote_tasks WHERE id IN ( \
        SELECT id FROM remote_tasks WHERE status IN ('success','failed') AND completed_at<? \
        ORDER BY completed_at LIMIT ?)",
-    "DELETE FROM alert_states WHERE active=0 AND state_key IN ( \
+    "DELETE FROM alert_states WHERE state_key IN ( \
        SELECT state_key FROM alert_states WHERE active=0 AND updated_at<? \
        AND NOT EXISTS (SELECT 1 FROM notification_outbox WHERE notification_outbox.state_key=alert_states.state_key) \
        ORDER BY updated_at LIMIT ?)",

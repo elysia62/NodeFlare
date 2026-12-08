@@ -167,9 +167,13 @@ pub async fn run_periodic(
         if let Some(expires_at) = server.expires_at {
             let expiring = settings.expiry_alert_days > 0
                 && expires_at >= current
-                && expires_at - current <= settings.expiry_alert_days * 86_400;
+                && expires_at.saturating_sub(current)
+                    <= settings.expiry_alert_days.saturating_mul(86_400);
             let key = format!("expiry:{}", server.id);
-            let days = (expires_at - current + 86_399) / 86_400;
+            let message = expiring.then(|| {
+                let days = expires_at.saturating_sub(current).saturating_add(86_399) / 86_400;
+                format!("预计还有 {days} 天到期")
+            });
             record_observation(
                 db,
                 queries::AlertObservation {
@@ -178,10 +182,10 @@ pub async fn run_periodic(
                     rule_id: None,
                     active: expiring,
                     details: serde_json::json!({"expires_at": expires_at}),
-                    notification: expiring.then_some(queries::AlertNotification {
+                    notification: message.as_deref().map(|text| queries::AlertNotification {
                         title: "服务器即将到期",
                         server_name: &server.name,
-                        message: &format!("预计还有 {days} 天到期"),
+                        message: text,
                     }),
                 },
             )
@@ -255,72 +259,125 @@ fn traffic_milestones(start: i64) -> Vec<i64> {
     milestones
 }
 
+#[cfg(test)]
 pub async fn deliver_next(
     db: &Database,
     settings: &Settings,
     client: &reqwest::Client,
     webhook_client: &reqwest::Client,
 ) -> Result<bool> {
-    let telegram = queries::raw_telegram_settings(db)
-        .await?
-        .filter(|settings| settings.enabled);
-    let webhooks = queries::list_raw_webhook_settings(db)
-        .await?
-        .into_iter()
-        .filter(|settings| settings.enabled)
-        .map(|settings| (settings.preset.as_str(), settings))
-        .collect::<std::collections::BTreeMap<_, _>>();
+    deliver_next_with_activity(db, None, settings, client, webhook_client).await
+}
+
+pub async fn deliver_next_with_activity(
+    db: &Database,
+    activity: Option<&crate::activity::DatabaseActivity>,
+    settings: &Settings,
+    client: &reqwest::Client,
+    webhook_client: &reqwest::Client,
+) -> Result<bool> {
+    let (telegram, webhooks, notification, completed) = {
+        let _guard = match activity {
+            Some(activity) => match activity.read() {
+                Ok(guard) => Some(guard),
+                Err(_) => return Ok(false),
+            },
+            None => None,
+        };
+        let telegram = queries::raw_telegram_settings(db)
+            .await?
+            .filter(|settings| settings.enabled);
+        let webhooks = queries::list_raw_webhook_settings(db)
+            .await?
+            .into_iter()
+            .filter(|settings| settings.enabled)
+            .map(|settings| (settings.preset.as_str(), settings))
+            .collect::<std::collections::BTreeMap<_, _>>();
+        if telegram.is_none() && webhooks.is_empty() {
+            return Ok(false);
+        }
+        let Some(notification) = queries::next_notification(db).await? else {
+            return Ok(false);
+        };
+        let completed = queries::delivered_notification_channels(db, &notification.id).await?;
+        (telegram, webhooks, notification, completed)
+    };
     let channels = telegram
         .as_ref()
         .map(|_| "telegram")
         .into_iter()
         .chain(webhooks.keys().copied())
+        .filter(|channel| !completed.iter().any(|done| done == channel))
         .collect::<Vec<_>>();
-    if channels.is_empty() {
-        return Ok(false);
-    }
+    let id = notification.id.clone();
+    let attempts = notification.attempts;
     let site = settings.site_name.as_str();
     let tz = settings.notification_timezone.as_str();
-    deliver_next_with(db, |notification| async move {
-        let telegram = telegram.as_ref();
-        let webhooks = &webhooks;
-        // 闭包每次投递都会调用，显式复制这些借用以免被移动。
-        let site = site;
-        let tz = tz;
-        let notification = &notification;
-        deliver_channels_with(db, &notification.id, &channels, |channel| async move {
-            match channel {
-                "telegram" => {
-                    send_telegram(
-                        telegram.unwrap(),
-                        client,
-                        &notification.title,
-                        &notification.server_name,
-                        &notification.message,
-                        tz,
-                    )
-                    .await
-                }
-                channel => {
-                    crate::webhook::send(
-                        webhook_client,
-                        &webhooks[channel],
-                        &crate::webhook::Message {
-                            title: &notification.title,
-                            node: &notification.server_name,
-                            message: &notification.message,
-                            event: notification_event(&notification.title),
-                            site,
-                        },
-                        tz,
-                    )
-                    .await
+    let telegram_ref = telegram.as_ref();
+    let webhooks_ref = &webhooks;
+    let notification_ref = &notification;
+    // Outbound Telegram/Webhook HTTP runs without holding database activity locks
+    // so database maintenance is never blocked by slow external endpoints.
+    let results = futures_util::future::join_all(channels.into_iter().map(|channel| async move {
+        let outcome = match channel {
+            "telegram" => {
+                send_telegram(
+                    telegram_ref.unwrap(),
+                    client,
+                    &notification_ref.title,
+                    &notification_ref.server_name,
+                    &notification_ref.message,
+                    tz,
+                )
+                .await
+            }
+            channel => {
+                crate::webhook::send(
+                    webhook_client,
+                    &webhooks_ref[channel],
+                    &crate::webhook::Message {
+                        title: &notification_ref.title,
+                        node: &notification_ref.server_name,
+                        message: &notification_ref.message,
+                        event: notification_event(&notification_ref.title),
+                        site,
+                    },
+                    tz,
+                )
+                .await
+            }
+        };
+        (channel, outcome)
+    }))
+    .await;
+
+    let _guard = match activity {
+        Some(activity) => match activity.write() {
+            Ok(guard) => Some(guard),
+            Err(_) => return Ok(false),
+        },
+        None => None,
+    };
+    let mut first_error = None;
+    for (channel, outcome) in results {
+        match outcome {
+            Ok(()) => {
+                queries::mark_notification_delivered(db, &id, channel).await?;
+            }
+            Err(error) => {
+                if first_error.is_none() {
+                    first_error = Some(error.context(format!("{channel} notification failed")));
                 }
             }
-        })
-        .await
-    })
-    .await
+        }
+    }
+    if let Some(error) = first_error {
+        queries::retry_notification(db, &id, attempts).await?;
+        tracing::warn!(%error, notification_id = id, "notification scheduled for retry");
+        return Ok(false);
+    }
+    queries::complete_notification(db, &id).await?;
+    Ok(true)
 }
 
 fn notification_event(title: &str) -> &'static str {
@@ -335,6 +392,7 @@ fn notification_event(title: &str) -> &'static str {
     }
 }
 
+#[cfg(test)]
 async fn deliver_next_with<F, Fut>(db: &Database, deliver: F) -> Result<bool>
 where
     F: FnOnce(queries::PendingAlertNotification) -> Fut,
@@ -354,6 +412,7 @@ where
     Ok(true)
 }
 
+#[cfg(test)]
 async fn deliver_channels_with<F, Fut>(
     db: &Database,
     notification_id: &str,
@@ -416,13 +475,9 @@ async fn send_telegram(
         .await
         .map_err(reqwest::Error::without_url)?;
     let status = response.status();
-    let body = response
-        .bytes()
+    let body = crate::read_bounded_body(response, 64 * 1024, "Telegram response is too large")
         .await
-        .map_err(reqwest::Error::without_url)?;
-    if body.len() > 64 * 1024 {
-        anyhow::bail!("Telegram response is too large");
-    }
+        .map_err(|error| anyhow::anyhow!("{error}"))?;
     let value = serde_json::from_slice::<Value>(&body).unwrap_or(Value::Null);
     if !status.is_success() || value.get("ok").and_then(Value::as_bool) != Some(true) {
         // Surface Telegram's error_code/description (e.g. "chat not found",
@@ -449,11 +504,41 @@ async fn send_telegram(
     Ok(())
 }
 
+pub fn valid_telegram_bot_token(token: &str) -> bool {
+    let token = token.trim();
+    if token.is_empty() || token.len() > 512 {
+        return false;
+    }
+    let Some((bot_id, secret)) = token.split_once(':') else {
+        return false;
+    };
+    !bot_id.is_empty()
+        && bot_id.len() <= 32
+        && bot_id.bytes().all(|byte| byte.is_ascii_digit())
+        && !secret.is_empty()
+        && secret
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+}
+
+pub fn validate_telegram_input(input: &crate::models::TelegramSettingsInput) -> Result<()> {
+    if !valid_telegram_bot_token(&input.bot_token) {
+        anyhow::bail!("Telegram Bot Token 无效");
+    }
+    if input.chat_id.trim().is_empty() || input.chat_id.len() > 128 {
+        anyhow::bail!("Telegram Chat ID 无效");
+    }
+    if input.template.trim().is_empty() || input.template.chars().count() > 4000 {
+        anyhow::bail!("Telegram 消息模板无效");
+    }
+    if input.message_thread_id.is_some_and(|value| value <= 0) {
+        anyhow::bail!("Telegram 配置格式无效");
+    }
+    Ok(())
+}
+
 fn validate_settings(settings: &TelegramSettingsView) -> Result<()> {
-    if settings.bot_token.trim().is_empty()
-        || settings.bot_token.len() > 512
-        || settings.bot_token.chars().any(char::is_whitespace)
-    {
+    if !valid_telegram_bot_token(&settings.bot_token) {
         anyhow::bail!("Telegram Bot Token 无效");
     }
     if settings.chat_id.trim().is_empty() || settings.chat_id.len() > 128 {
@@ -480,11 +565,26 @@ pub(crate) fn format_notification_time(tz: &str) -> String {
 
 fn render(template: &str, title: &str, server: &str, message: &str, tz: &str) -> String {
     let time = format_notification_time(tz);
-    template
-        .replace("{{title}}", title)
-        .replace("{{server}}", server)
-        .replace("{{message}}", message)
-        .replace("{{time}}", &time)
+    let mut remaining = template;
+    let mut output = String::with_capacity(template.len());
+    while let Some(start) = remaining.find("{{") {
+        output.push_str(&remaining[..start]);
+        remaining = &remaining[start..];
+        let Some(end) = remaining.find("}}") else {
+            break;
+        };
+        let key = &remaining[2..end];
+        match key {
+            "title" => output.push_str(title),
+            "server" => output.push_str(server),
+            "message" => output.push_str(message),
+            "time" => output.push_str(&time),
+            _ => output.push_str(&remaining[..end + 2]),
+        }
+        remaining = &remaining[end + 2..];
+    }
+    output.push_str(remaining);
+    output
 }
 
 #[cfg(test)]

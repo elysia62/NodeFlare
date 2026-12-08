@@ -7,7 +7,7 @@ use axum::{
 use std::sync::Arc;
 
 use crate::AppState;
-use crate::routes::{ApiResponse, bearer_or_cookie};
+use crate::routes::{ApiResponse, bearer_token, cookie};
 
 fn business_write(method: &Method, path: &str) -> bool {
     !matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS)
@@ -37,14 +37,69 @@ pub async fn database_activity(
     next.run(request).await
 }
 
+fn same_origin_cookie_request(method: &Method, headers: &axum::http::HeaderMap) -> bool {
+    if matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS) {
+        return true;
+    }
+    if let Some(site) = headers
+        .get("sec-fetch-site")
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        && !site.eq_ignore_ascii_case("same-origin")
+        && !site.eq_ignore_ascii_case("none")
+    {
+        return false;
+    }
+    if let Some(origin) = headers
+        .get(header::ORIGIN)
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+    {
+        let Ok(url) = url::Url::parse(origin) else {
+            return false;
+        };
+        let Some(origin_host) = url.host_str() else {
+            return false;
+        };
+        let Some(host_header) = headers
+            .get(header::HOST)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.parse::<axum::http::uri::Authority>().ok())
+        else {
+            return false;
+        };
+        let origin_host = origin_host.trim_start_matches('[').trim_end_matches(']');
+        let expected_host = host_header
+            .host()
+            .trim_start_matches('[')
+            .trim_end_matches(']');
+        if !origin_host.eq_ignore_ascii_case(expected_host) {
+            return false;
+        }
+        if let Some(expected_port) = host_header.port_u16()
+            && url.port_or_known_default() != Some(expected_port)
+        {
+            return false;
+        }
+    }
+    true
+}
+
 pub async fn auth_middleware(
     State(state): State<Arc<AppState>>,
     mut request: Request,
     next: Next,
 ) -> Response {
-    let Some(token) = bearer_or_cookie(request.headers()) else {
+    let (token, from_cookie) = if let Some(token) = bearer_token(request.headers()) {
+        (token, false)
+    } else if let Some(token) = cookie(request.headers(), "nodeflare_admin") {
+        (token, true)
+    } else {
         return ApiResponse::unauthorized("请先登录").into_response();
     };
+    if from_cookie && !same_origin_cookie_request(request.method(), request.headers()) {
+        return ApiResponse::forbidden("跨源请求被拒绝").into_response();
+    }
     match crate::db::session_identity(&state.db, &token).await {
         Ok(Some(identity)) => {
             request.extensions_mut().insert(AuthenticatedUser {
@@ -129,5 +184,33 @@ mod tests {
         assert!(business_write(&Method::PATCH, "/api/admin/settings"));
         assert!(business_write(&Method::POST, "/api/admin/remote/task"));
         assert!(business_write(&Method::DELETE, "/api/admin/servers/node"));
+    }
+
+    #[test]
+    fn cookie_csrf_rejects_same_site_and_mismatched_origin_mutations() {
+        use axum::http::HeaderMap;
+        let mut headers = HeaderMap::new();
+        headers.insert(header::HOST, HeaderValue::from_static("status.example.com"));
+        headers.insert("sec-fetch-site", HeaderValue::from_static("same-site"));
+        assert!(!same_origin_cookie_request(&Method::POST, &headers));
+        assert!(same_origin_cookie_request(&Method::GET, &headers));
+
+        let mut headers = HeaderMap::new();
+        headers.insert(header::HOST, HeaderValue::from_static("status.example.com"));
+        headers.insert("sec-fetch-site", HeaderValue::from_static("same-origin"));
+        headers.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("https://status.example.com"),
+        );
+        assert!(same_origin_cookie_request(&Method::POST, &headers));
+
+        headers.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("https://blog.example.com"),
+        );
+        assert!(!same_origin_cookie_request(&Method::POST, &headers));
+
+        headers.insert(header::ORIGIN, HeaderValue::from_static("null"));
+        assert!(!same_origin_cookie_request(&Method::POST, &headers));
     }
 }

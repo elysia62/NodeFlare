@@ -1,4 +1,6 @@
-use super::super::{Database, now};
+use super::super::Database;
+#[cfg(test)]
+use super::super::now;
 use super::history::{HISTORY_AGGREGATE_COLUMNS, HistoryRow, aggregate_history};
 use super::{AgentIdentity, PersistResult, TrafficState};
 use crate::models::{AgentLatencyResult, AgentReport};
@@ -24,6 +26,7 @@ impl Drop for InvalidateHistory<'_> {
     }
 }
 
+#[cfg(test)]
 pub async fn save_agent_batch(
     db: &Database,
     identity: &AgentIdentity,
@@ -31,10 +34,29 @@ pub async fn save_agent_batch(
     reports: &[AgentReport],
     remote_ip: &str,
 ) -> Result<PersistResult> {
+    save_agent_batch_at(
+        db,
+        identity,
+        batch_id,
+        reports,
+        remote_ip,
+        super::super::now(),
+    )
+    .await
+}
+
+pub(crate) async fn save_agent_batch_at(
+    db: &Database,
+    identity: &AgentIdentity,
+    batch_id: &str,
+    reports: &[AgentReport],
+    remote_ip: &str,
+    validation_now: i64,
+) -> Result<PersistResult> {
     let mut reports = reports.to_vec();
     reports.sort_by_key(|report| report.timestamp);
     reports.dedup_by_key(|report| report.timestamp);
-    let current = now();
+    let current = validation_now;
     reports.retain(|report| {
         report.timestamp > 0
             && report.timestamp >= current - AGENT_REPORT_MAX_AGE_SECONDS
@@ -48,11 +70,7 @@ pub async fn save_agent_batch(
         anyhow::bail!("report batch exceeds 720 samples");
     }
 
-    let mut transaction = if db.is_postgres() {
-        db.pool().begin().await?
-    } else {
-        db.pool().begin_with("BEGIN IMMEDIATE").await?
-    };
+    let mut transaction = db.begin_write().await?;
     if db.is_postgres() {
         sqlx::query("SELECT id FROM servers WHERE id=$1 FOR UPDATE")
             .bind(&identity.server_id)
@@ -185,17 +203,20 @@ pub async fn save_agent_batch(
 
 pub(crate) use nodeflare_telemetry::valid_report as valid_agent_report;
 
-pub(crate) async fn load_traffic_state(
+pub(crate) async fn load_traffic_state_with<'e, E>(
     db: &Database,
-    transaction: &mut Transaction<'_, Any>,
+    executor: E,
     server_id: &str,
-) -> Result<TrafficState> {
+) -> Result<TrafficState>
+where
+    E: sqlx::Executor<'e, Database = Any>,
+{
     let row = sqlx::query(db.sql(
         "SELECT cycle_key, reset_day, reset_timezone, timestamp, raw_rx, raw_tx, used_rx, used_tx \
          FROM server_traffic_state WHERE server_id=?",
     ))
     .bind(server_id)
-    .fetch_optional(&mut **transaction)
+    .fetch_optional(executor)
     .await?;
     row.map(|row| {
         Ok::<TrafficState, sqlx::Error>(TrafficState {
@@ -213,6 +234,14 @@ pub(crate) async fn load_traffic_state(
     .transpose()
     .map(Option::unwrap_or_default)
     .map_err(Into::into)
+}
+
+pub(crate) async fn load_traffic_state(
+    db: &Database,
+    transaction: &mut Transaction<'_, Any>,
+    server_id: &str,
+) -> Result<TrafficState> {
+    load_traffic_state_with(db, &mut **transaction, server_id).await
 }
 
 /// 读取节点当前的手动校准量。与连接上的缓存分开取，保证账期切换后
@@ -237,10 +266,7 @@ async fn load_corrections(
 }
 
 pub(crate) async fn agent_traffic_state(db: &Database, server_id: &str) -> Result<TrafficState> {
-    let mut transaction = db.pool().begin().await?;
-    let state = load_traffic_state(db, &mut transaction, server_id).await?;
-    transaction.rollback().await?;
-    Ok(state)
+    load_traffic_state_with(db, db.pool(), server_id).await
 }
 
 /// 把一批上报折算成"本周期已用流量"，并把结果写回 report 的累计字段。
@@ -383,17 +409,11 @@ pub(crate) async fn save_history_rows(
         let mut value_groups = Vec::with_capacity(batch.len());
         for row in batch {
             let report = &row.report;
-            let mut placeholders = Vec::with_capacity(27 + HISTORY_AGGREGATE_COLUMNS.len());
-            for _ in 0..27 + HISTORY_AGGREGATE_COLUMNS.len() {
-                placeholders.push(if db.is_postgres() {
-                    let placeholder = format!("${parameter_index}");
-                    parameter_index += 1;
-                    placeholder
-                } else {
-                    "?".to_string()
-                });
-            }
-            value_groups.push(format!("({})", placeholders.join(",")));
+            value_groups.push(placeholder_group(
+                db,
+                &mut parameter_index,
+                27 + HISTORY_AGGREGATE_COLUMNS.len(),
+            ));
             macro_rules! add {
                 ($value:expr) => {
                     arguments.add($value).map_err(|error| {
@@ -455,6 +475,7 @@ pub(crate) async fn save_history_rows(
             merge_sql,
         );
         sqlx::query_with(AssertSqlSafe(sql), arguments)
+            .persistent(false)
             .execute(&mut **transaction)
             .await?;
     }
@@ -504,23 +525,36 @@ pub(crate) fn history_merge_sql() -> String {
             THEN metric_history.{column} ELSE excluded.{column} END"
         ));
     }
-    for (column, minimum) in [
-        ("cpu_min", true),
-        ("cpu_max", false),
-        ("mem_used_max", false),
+    for (column, fallback, minimum) in [
+        ("cpu_min", "metric_history.cpu", true),
+        ("cpu_max", "metric_history.cpu", false),
+        ("mem_used_max", "metric_history.mem_used", false),
     ] {
-        let old = format!("metric_history.{column}");
+        let old = format!("COALESCE(metric_history.{column},{fallback})");
         let comparison = if minimum { "<" } else { ">" };
         updates.push(format!(
             "{column}=CASE WHEN {old}{comparison}excluded.{column} \
             THEN {old} ELSE excluded.{column} END"
         ));
     }
-    for prefix in ["memory", "disk", "net_in", "net_out"] {
-        let mean = format!("metric_history.{prefix}_avg");
-        let min = format!("metric_history.{prefix}_min");
-        updates.push(format!("{prefix}_avg=({mean}*metric_history.sample_count \
-            +excluded.{prefix}_avg*excluded.sample_count)/(metric_history.sample_count+excluded.sample_count)"));
+    for (prefix, fallback) in [
+        (
+            "memory",
+            "CASE WHEN metric_history.mem_total>0 THEN CAST(metric_history.mem_used AS DOUBLE PRECISION)*100.0/metric_history.mem_total ELSE 0.0 END",
+        ),
+        (
+            "disk",
+            "CASE WHEN metric_history.disk_total>0 THEN CAST(metric_history.disk_used AS DOUBLE PRECISION)*100.0/metric_history.disk_total ELSE 0.0 END",
+        ),
+        ("net_in", "metric_history.net_in"),
+        ("net_out", "metric_history.net_out"),
+    ] {
+        let mean = format!("COALESCE(metric_history.{prefix}_avg,{fallback})");
+        let min = format!("COALESCE(metric_history.{prefix}_min,{fallback})");
+        updates.push(format!(
+            "{prefix}_avg=({mean}*metric_history.sample_count \
+            +excluded.{prefix}_avg*excluded.sample_count)/(metric_history.sample_count+excluded.sample_count)"
+        ));
         updates.push(format!(
             "{prefix}_min=CASE WHEN {min}<excluded.{prefix}_min \
             THEN {min} ELSE excluded.{prefix}_min END"
@@ -530,8 +564,8 @@ pub(crate) fn history_merge_sql() -> String {
         updates.push(format!("{column}=excluded.{column}"));
     }
     updates.push(
-        "first_timestamp=CASE WHEN metric_history.first_timestamp<excluded.first_timestamp THEN \
-        metric_history.first_timestamp \
+        "first_timestamp=CASE WHEN COALESCE(NULLIF(metric_history.first_timestamp,0),metric_history.timestamp)<excluded.first_timestamp THEN \
+        COALESCE(NULLIF(metric_history.first_timestamp,0),metric_history.timestamp) \
         ELSE excluded.first_timestamp END"
             .to_string(),
     );
@@ -560,17 +594,7 @@ pub(crate) async fn save_latency_rows(
         let mut parameter_index = 1_usize;
         let mut value_groups = Vec::with_capacity(batch.len());
         for result in batch {
-            let mut placeholders = Vec::with_capacity(5);
-            for _ in 0..5 {
-                placeholders.push(if db.is_postgres() {
-                    let placeholder = format!("${parameter_index}");
-                    parameter_index += 1;
-                    placeholder
-                } else {
-                    "?".to_string()
-                });
-            }
-            value_groups.push(format!("({})", placeholders.join(",")));
+            value_groups.push(placeholder_group(db, &mut parameter_index, 5));
             for value in [result.task_id.clone(), server_id.to_string()] {
                 arguments
                     .add(value)
@@ -597,6 +621,7 @@ pub(crate) async fn save_latency_rows(
             value_groups.join(",")
         );
         sqlx::query_with(AssertSqlSafe(sql), arguments)
+            .persistent(false)
             .execute(&mut **transaction)
             .await?;
     }

@@ -132,6 +132,9 @@ pub async fn handle(
     response
 }
 
+const AGENT_PING_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
+const AGENT_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+
 async fn run(
     socket: WebSocket,
     state: Arc<AppState>,
@@ -140,6 +143,8 @@ async fn run(
     token: String,
     remote_control: bool,
 ) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
     let connection_id = uuid::Uuid::new_v4().to_string();
     let (mut websocket_tx, mut websocket_rx) = socket.split();
     let Ok(activity) = state.database_activity.write() else {
@@ -147,51 +152,53 @@ async fn run(
         return;
     };
     let (outbound_tx, mut outbound_rx) = mpsc::channel::<AgentCommand>(256);
+    let replaced = Arc::new(AtomicBool::new(false));
+    let close = Arc::new(tokio::sync::Notify::new());
     // Identity fields (cpu_model, os, kernel, …) are sent only when they change,
     // so each connection keeps the last set seen and re-applies it to every
     // sample. The Agent replays them after a reconnect too.
     let mut info = None;
-    // Registration, admin calibration and ingestion share this lock order.
-    // Load the watermark and identity before making the connection visible.
-    let mut agents = state.agents.write().await;
-    if let Some(previous) = agents.get(&identity.server_id).cloned()
-        && let Err(error) = previous.ingest.lock().await.flush(&state.db).await
-    {
-        drop(agents);
-        let _ = websocket_tx.send(Message::Close(None)).await;
-        tracing::warn!(%error, server_id = %identity.server_id, "failed to persist replaced Agent tail");
-        return;
-    }
-    let initialized = super::ingest::AgentBuffer::new(&state.db, &identity.server_id).await;
-    let current_identity = crate::db::queries::agent_identity(&state.db, &token)
-        .await
-        .ok()
-        .flatten()
-        .filter(|current| current.server_id == identity.server_id);
-    let (Some(identity), Ok(buffer)) = (current_identity, initialized) else {
-        drop(agents);
-        let _ = websocket_tx.send(Message::Close(None)).await;
-        tracing::warn!("rejected stale Agent connection");
-        return;
+    let server_lock = state.server_lock(&identity.server_id).await;
+    let (identity, ingest) = {
+        let _server_guard = server_lock.lock().await;
+        let previous = state.agents.write().await.remove(&identity.server_id);
+        if let Some(previous) = previous {
+            previous.signal_close();
+            if let Err(error) = previous.ingest.lock().await.flush(&state.db).await {
+                let _ = websocket_tx.send(Message::Close(None)).await;
+                tracing::warn!(%error, server_id = %identity.server_id, "failed to persist replaced Agent tail");
+                return;
+            }
+        }
+        let initialized = super::ingest::AgentBuffer::new(&state.db, &identity.server_id).await;
+        let current_identity = crate::db::queries::agent_identity(&state.db, &token)
+            .await
+            .ok()
+            .flatten()
+            .filter(|current| current.server_id == identity.server_id);
+        let (Some(identity), Ok(buffer)) = (current_identity, initialized) else {
+            let _ = websocket_tx.send(Message::Close(None)).await;
+            tracing::warn!("rejected stale Agent connection");
+            return;
+        };
+        let ingest = Arc::new(tokio::sync::Mutex::new(super::ingest::AgentIngest {
+            identity: identity.clone(),
+            remote_ip: remote_ip.clone(),
+            buffer,
+        }));
+        state.agents.write().await.insert(
+            identity.server_id.clone(),
+            AgentConnection {
+                connection_id: connection_id.clone(),
+                remote_control,
+                replaced: Arc::clone(&replaced),
+                close: Arc::clone(&close),
+                sender: outbound_tx.clone(),
+                ingest: Arc::clone(&ingest),
+            },
+        );
+        (identity, ingest)
     };
-    let ingest = Arc::new(tokio::sync::Mutex::new(super::ingest::AgentIngest {
-        identity: identity.clone(),
-        remote_ip: remote_ip.clone(),
-        buffer,
-    }));
-    let previous = agents.insert(
-        identity.server_id.clone(),
-        AgentConnection {
-            connection_id: connection_id.clone(),
-            remote_control,
-            sender: outbound_tx.clone(),
-            ingest: Arc::clone(&ingest),
-        },
-    );
-    drop(agents);
-    if let Some(previous) = previous {
-        let _ = previous.sender.try_send(AgentCommand::Close);
-    }
 
     tracing::info!(server_id = %identity.server_id, remote_ip, "Agent connected");
 
@@ -209,38 +216,73 @@ async fn run(
     // not replay an old command; the Agent retries its persisted results itself.
     drop(activity);
 
+    let writer_close = Arc::clone(&close);
     let writer = tokio::spawn(async move {
-        while let Some(command) = outbound_rx.recv().await {
-            match command {
-                AgentCommand::Text(text) => {
-                    if websocket_tx.send(Message::Text(text.into())).await.is_err() {
-                        break;
-                    }
-                }
-                AgentCommand::Pong(payload) => {
-                    if websocket_tx
-                        .send(Message::Pong(payload.into()))
-                        .await
-                        .is_err()
-                    {
-                        break;
-                    }
-                }
-                AgentCommand::Close => {
+        loop {
+            tokio::select! {
+                biased;
+                () = writer_close.notified() => {
                     let _ = websocket_tx.send(Message::Close(None)).await;
                     break;
+                }
+                command = outbound_rx.recv() => match command {
+                    Some(AgentCommand::Text(text)) => {
+                        if websocket_tx.send(Message::Text(text.into())).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some(AgentCommand::Ping(payload)) => {
+                        if websocket_tx.send(Message::Ping(payload.into())).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some(AgentCommand::Pong(payload)) => {
+                        if websocket_tx
+                            .send(Message::Pong(payload.into()))
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Some(AgentCommand::Close) | None => {
+                        let _ = websocket_tx.send(Message::Close(None)).await;
+                        break;
+                    }
                 }
             }
         }
     });
 
-    while let Some(message) = websocket_rx.next().await {
-        // Registration waits for in-flight ingestion before loading the next connection's watermark.
-        let connections = state.agents.read().await;
-        if !connections
-            .get(&identity.server_id)
-            .is_some_and(|connection| connection.connection_id == connection_id)
-        {
+    let mut ping_interval = tokio::time::interval(AGENT_PING_INTERVAL);
+    ping_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    ping_interval.tick().await;
+    let mut last_activity = tokio::time::Instant::now();
+
+    loop {
+        if replaced.load(Ordering::Acquire) {
+            break;
+        }
+        let message = tokio::select! {
+            () = close.notified() => break,
+            _ = ping_interval.tick() => {
+                if last_activity.elapsed() >= AGENT_IDLE_TIMEOUT {
+                    tracing::warn!(server_id = %identity.server_id, "Agent timed out without activity");
+                    break;
+                }
+                if outbound_tx.try_send(AgentCommand::Ping(Vec::new())).is_err() {
+                    tracing::warn!(server_id = %identity.server_id, "Agent outbound queue saturated; closing connection");
+                    break;
+                }
+                continue;
+            }
+            next = websocket_rx.next() => match next {
+                Some(message) => message,
+                None => break,
+            }
+        };
+        last_activity = tokio::time::Instant::now();
+        if replaced.load(Ordering::Acquire) {
             break;
         }
         match message {
@@ -253,12 +295,15 @@ async fn run(
                     let update: telemetry::Update = telemetry::decode(&bytes)?;
                     let persist = update.persist;
                     let reports = update.into_reports(&mut info)?;
-                    let result = ingest
-                        .lock()
-                        .await
+                    let mut ingest_guard = ingest.lock().await;
+                    if replaced.load(Ordering::Acquire) {
+                        return Ok::<_, anyhow::Error>(());
+                    }
+                    let result = ingest_guard
                         .buffer
                         .receive(&state.db, &identity, &remote_ip, reports, persist)
                         .await?;
+                    drop(ingest_guard);
                     send_rejections(&outbound_tx, &result.rejected);
                     if result.latest.is_some() || result.rejected.is_empty() {
                         state
@@ -274,34 +319,41 @@ async fn run(
                         }
                     }
                     if let Some(report) = result.latest {
-                        let mut live = state.live_reports.write().await;
-                        if live
-                            .get(&identity.server_id)
-                            .is_none_or(|current| current.timestamp < report.timestamp)
-                        {
-                            broadcast_reports(&state, &identity, &result.samples);
-                            let mut cached = report;
-                            if let Some(previous) = live.get(&identity.server_id) {
+                        let should_broadcast = {
+                            let mut live = state.live_reports.write().await;
+                            if live
+                                .get(&identity.server_id)
+                                .is_none_or(|current| current.timestamp < report.timestamp)
+                            {
+                                let mut cached = report;
+                                if let Some(previous) = live.get(&identity.server_id) {
+                                    cached
+                                        .latency_results
+                                        .extend(previous.latency_results.iter().cloned());
+                                }
+                                cached.latency_results.sort_by(|left, right| {
+                                    left.task_id
+                                        .cmp(&right.task_id)
+                                        .then(right.timestamp.cmp(&left.timestamp))
+                                });
                                 cached
                                     .latency_results
-                                    .extend(previous.latency_results.iter().cloned());
+                                    .dedup_by(|left, right| left.task_id == right.task_id);
+                                cached
+                                    .latency_results
+                                    .retain(|value| value.timestamp >= crate::db::now() - 7200);
+                                cached
+                                    .latency_results
+                                    .sort_by_key(|value| std::cmp::Reverse(value.timestamp));
+                                cached.latency_results.truncate(4096);
+                                live.insert(identity.server_id.clone(), cached);
+                                true
+                            } else {
+                                false
                             }
-                            cached.latency_results.sort_by(|left, right| {
-                                left.task_id
-                                    .cmp(&right.task_id)
-                                    .then(right.timestamp.cmp(&left.timestamp))
-                            });
-                            cached
-                                .latency_results
-                                .dedup_by(|left, right| left.task_id == right.task_id);
-                            cached
-                                .latency_results
-                                .retain(|value| value.timestamp >= crate::db::now() - 7200);
-                            cached
-                                .latency_results
-                                .sort_by_key(|value| std::cmp::Reverse(value.timestamp));
-                            cached.latency_results.truncate(4096);
-                            live.insert(identity.server_id.clone(), cached);
+                        };
+                        if should_broadcast {
+                            broadcast_reports(&state, &identity, &result.samples);
                         }
                     }
                     Ok::<_, anyhow::Error>(())
@@ -319,17 +371,21 @@ async fn run(
             Ok(Message::Ping(payload)) => {
                 let _ = outbound_tx.try_send(AgentCommand::Pong(payload.to_vec()));
             }
+            Ok(Message::Pong(_)) => {}
             Ok(Message::Close(_)) | Err(_) => break,
             _ => {}
         }
     }
     writer.abort();
     {
-        let mut agents = state.agents.write().await;
-        if agents
+        let _server_guard = server_lock.lock().await;
+        let is_current = state
+            .agents
+            .read()
+            .await
             .get(&identity.server_id)
-            .is_some_and(|connection| connection.connection_id == connection_id)
-        {
+            .is_some_and(|connection| connection.connection_id == connection_id);
+        if is_current {
             // Preserve the last live samples for offline calibration and
             // reconnects, even when the normal persistence interval is longer.
             if let Ok(_activity) = state.database_activity.write()
@@ -337,7 +393,7 @@ async fn run(
             {
                 tracing::warn!(%error, server_id = %identity.server_id, "failed to persist disconnected Agent tail");
             }
-            agents.remove(&identity.server_id);
+            state.agents.write().await.remove(&identity.server_id);
         }
     }
     tracing::info!(server_id = %identity.server_id, "Agent disconnected");
@@ -623,6 +679,8 @@ mod tests {
         let mut connection = AgentConnection {
             connection_id: "test".to_string(),
             remote_control: true,
+            replaced: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            close: Arc::new(tokio::sync::Notify::new()),
             sender,
             ingest: Arc::new(tokio::sync::Mutex::new(super::super::ingest::AgentIngest {
                 identity: AgentIdentity {

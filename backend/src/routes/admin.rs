@@ -24,6 +24,7 @@ use tokio_util::io::ReaderStream;
 use url::Url;
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DatabaseRestoreInput {
     filename: String,
 }
@@ -35,11 +36,10 @@ pub struct DatabaseMigrationInput {
 }
 
 pub async fn servers_get(State(state): State<Arc<AppState>>) -> Result<Response, ApiResponse> {
-    let live = state.live_reports.read().await;
+    let live = state.live_reports.read().await.clone();
     let mut servers = crate::db::queries::list_servers_with_live(&state.db, true, &live)
         .await
         .map_err(ApiResponse::internal)?;
-    drop(live);
     let agents = state.agents.read().await;
     for server in &mut servers {
         server.remote_control = agents
@@ -72,10 +72,13 @@ pub async fn server_patch(
 ) -> Result<Response, ApiResponse> {
     validate_id(&id)?;
     validate_server(&input).map_err(ApiResponse::bad_request)?;
-    // Wait for in-flight reports and flush the live tail before calculating an
-    // absolute total. Replayed samples after reconnect must not count it twice.
-    let mut agents = state.agents.write().await;
-    if let Some(connection) = agents.get(&id) {
+    // Serialize only this server's connection lifecycle and calibration so
+    // editing one node never pauses telemetry processing for other servers.
+    let server_lock = state.server_lock(&id).await;
+    let _server_guard = server_lock.lock().await;
+    let previous = state.agents.write().await.remove(&id);
+    if let Some(connection) = &previous {
+        connection.signal_close();
         connection
             .ingest
             .lock()
@@ -84,21 +87,14 @@ pub async fn server_patch(
             .await
             .map_err(ApiResponse::internal)?;
     }
-    let mut live = state.live_reports.write().await;
     if !crate::db::queries::update_server(&state.db, &id, &input)
         .await
         .map_err(ApiResponse::internal)?
     {
         return Err(ApiResponse::not_found("节点不存在"));
     }
-    live.remove(&id);
-    if let Some(connection) = agents.remove(&id) {
-        let _ = connection
-            .sender
-            .try_send(crate::websocket::AgentCommand::Close);
-    }
-    drop(live);
-    drop(agents);
+    state.live_reports.write().await.remove(&id);
+    drop(_server_guard);
     if !input.hidden {
         crate::websocket::dashboard::refresh_server(&state, &id);
     }
@@ -199,18 +195,13 @@ pub async fn settings_patch(
         .await
         .map_err(ApiResponse::internal)?;
     validate_settings(&state, &current, &input).await?;
-    let password_hash = input
-        .new_password_derived
-        .as_deref()
-        .map(crate::auth::hash_password)
-        .transpose()
-        .map_err(ApiResponse::internal)?;
     let next_username = input
         .admin_username
         .as_deref()
         .map_or(current.admin_username.as_str(), str::trim)
         .to_string();
     let username_changed = next_username != user.username;
+    let password_changed = input.new_password_derived.is_some();
     let turnstile_changed = input
         .turnstile_enabled
         .is_some_and(|value| value != current.turnstile_enabled)
@@ -225,7 +216,7 @@ pub async fn settings_patch(
             input.turnstile_secret_key.as_deref(),
             &current.turnstile_secret_key,
         ) != current.turnstile_secret_key;
-    if username_changed || password_hash.is_some() || turnstile_changed {
+    if username_changed || password_changed || turnstile_changed {
         super::auth::require_sensitive_auth(
             &state,
             &user,
@@ -237,6 +228,29 @@ pub async fn settings_patch(
         )
         .await?;
     }
+    let password_hash = match input.new_password_derived.as_deref() {
+        Some(derived) => {
+            Some(super::auth::hash_password_blocking(&state, derived.to_string()).await?)
+        }
+        None => None,
+    };
+    let _theme_guard = if let Some(theme_id) = input
+        .active_theme_id
+        .as_deref()
+        .filter(|id| *id != current.active_theme_id && *id != crate::theme::BUILTIN_THEME_ID)
+    {
+        let guard = state.theme_operations.lock().await;
+        let url = crate::db::queries::theme_resolved_url(&state.db, theme_id)
+            .await
+            .map_err(ApiResponse::internal)?
+            .ok_or_else(|| ApiResponse::bad_request("活动主题不存在"))?;
+        crate::theme::validate(&state.config.theme_dir, &url)
+            .await
+            .map_err(|error| ApiResponse::unprocessable(error.to_string()))?;
+        Some(guard)
+    } else {
+        None
+    };
     if !username_changed {
         input.admin_username = None;
     }
@@ -414,18 +428,12 @@ pub async fn telegram_put(
     State(state): State<Arc<AppState>>,
     Json(input): Json<TelegramSettingsInput>,
 ) -> Result<Response, ApiResponse> {
-    if input.bot_token.trim().is_empty()
-        || input.bot_token.len() > 512
-        || input.bot_token.chars().any(char::is_whitespace)
-        || input.chat_id.trim().is_empty()
-        || input.chat_id.len() > 128
-        || input.template.trim().is_empty()
-        || input.template.chars().count() > 4000
-        || input.message_thread_id.is_some_and(|value| value <= 0)
-    {
-        return Err(ApiResponse::bad_request("Telegram 配置格式无效"));
-    }
-    crate::db::queries::save_telegram_settings(&state.db, &input)
+    let resolved = crate::db::queries::resolve_telegram_settings(&state.db, input)
+        .await
+        .map_err(ApiResponse::internal)?;
+    crate::notify::validate_telegram_input(&resolved)
+        .map_err(|_| ApiResponse::bad_request("Telegram 配置格式无效"))?;
+    crate::db::queries::save_telegram_settings(&state.db, &resolved)
         .await
         .map_err(ApiResponse::internal)?;
     Ok(StatusCode::NO_CONTENT.into_response())
@@ -494,21 +502,33 @@ pub async fn themes_post(
     State(state): State<Arc<AppState>>,
     Json(input): Json<ThemeInput>,
 ) -> Result<Response, ApiResponse> {
-    let _themes = state.theme_operations.lock().await;
     validate_theme_name(&input.name)?;
     let source_url = crate::theme::normalize_repository_url(&input.url)
         .map_err(|error| ApiResponse::bad_request(error.to_string()))?;
     let digest = Sha256::digest(source_url.as_bytes());
     let id = format!("theme-{}", &hex::encode(digest)[..16]);
+    {
+        let _activity = state.database_activity.write()?;
+        if crate::db::queries::theme_exists(&state.db, &id)
+            .await
+            .map_err(ApiResponse::internal)?
+        {
+            return Err(ApiResponse::conflict("该主题已添加"));
+        }
+    }
+    // Download the remote archive before acquiring database/theme locks so a
+    // slow GitHub transfer never stalls maintenance or other theme operations.
+    let downloaded = crate::theme::download_latest_release(&state.http, &source_url)
+        .await
+        .map_err(|error| ApiResponse::unprocessable(error.to_string()))?;
+    let _activity = state.database_activity.write()?;
+    let _themes = state.theme_operations.lock().await;
     if crate::db::queries::theme_exists(&state.db, &id)
         .await
         .map_err(ApiResponse::internal)?
     {
         return Err(ApiResponse::conflict("该主题已添加"));
     }
-    let downloaded = crate::theme::download_latest_release(&state.http, &source_url)
-        .await
-        .map_err(|error| ApiResponse::unprocessable(error.to_string()))?;
     create_installed_theme(
         &state,
         id,
@@ -527,7 +547,6 @@ pub async fn themes_upload(
     Query(input): Query<ThemeUploadInput>,
     request: Request,
 ) -> Result<Response, ApiResponse> {
-    let _themes = state.theme_operations.lock().await;
     validate_theme_name(&input.name)?;
     let filename = validate_theme_filename(&input.filename)?;
     if request
@@ -542,15 +561,21 @@ pub async fn themes_upload(
             "主题 ZIP 不能超过 32 MiB",
         ));
     }
-    let archive = to_bytes(request.into_body(), crate::theme::THEME_ZIP_MAX_BYTES)
-        .await
-        .map_err(|_| ApiResponse::error(StatusCode::PAYLOAD_TOO_LARGE, "主题 ZIP 不能超过 32 MiB"))?
-        .to_vec();
+    let archive = tokio::time::timeout(
+        std::time::Duration::from_secs(120),
+        to_bytes(request.into_body(), crate::theme::THEME_ZIP_MAX_BYTES),
+    )
+    .await
+    .map_err(|_| ApiResponse::error(StatusCode::REQUEST_TIMEOUT, "主题 ZIP 上传超时"))?
+    .map_err(|_| ApiResponse::error(StatusCode::PAYLOAD_TOO_LARGE, "主题 ZIP 不能超过 32 MiB"))?
+    .to_vec();
     if archive.is_empty() {
         return Err(ApiResponse::bad_request("请选择非空 ZIP 文件"));
     }
     let digest = Sha256::digest(&archive);
     let id = format!("theme-{}", &hex::encode(digest)[..16]);
+    let _activity = state.database_activity.write()?;
+    let _themes = state.theme_operations.lock().await;
     if crate::db::queries::theme_exists(&state.db, &id)
         .await
         .map_err(ApiResponse::internal)?
@@ -705,7 +730,7 @@ fn validate_theme_name(name: &str) -> Result<(), ApiResponse> {
     Ok(())
 }
 
-fn validate_theme_filename(value: &str) -> Result<String, ApiResponse> {
+fn validate_zip_filename(value: &str) -> Option<String> {
     let filename = value.trim();
     if filename.is_empty()
         || filename.chars().count() > 255
@@ -714,16 +739,19 @@ fn validate_theme_filename(value: &str) -> Result<String, ApiResponse> {
         || filename.chars().any(char::is_control)
         || !filename.to_ascii_lowercase().ends_with(".zip")
     {
-        return Err(ApiResponse::bad_request(
-            "上传文件必须是名称有效的 ZIP 文件",
-        ));
+        return None;
     }
-    Ok(filename.to_string())
+    Some(filename.to_string())
+}
+
+fn validate_theme_filename(value: &str) -> Result<String, ApiResponse> {
+    validate_zip_filename(value)
+        .ok_or_else(|| ApiResponse::bad_request("上传文件必须是名称有效的 ZIP 文件"))
 }
 
 pub async fn exchange_refresh(State(state): State<Arc<AppState>>) -> Result<Response, ApiResponse> {
     Ok(Json(
-        crate::exchange::refresh(&state.db, &state.http, true)
+        crate::exchange::refresh(&state.db, Some(&state.database_activity), &state.http, true)
             .await
             .map_err(|error| ApiResponse::error(StatusCode::BAD_GATEWAY, error.to_string()))?,
     )
@@ -780,6 +808,7 @@ pub async fn database_migrate(
     let base = state
         .config_path
         .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or_else(|| std::path::Path::new("."));
     let target_url = crate::config::resolve_database_url(base, value)
         .map_err(|_| ApiResponse::bad_request("目标数据库 URL 格式无效"))?;
@@ -811,6 +840,7 @@ pub async fn database_migrate(
         .await
         .map_err(|error| ApiResponse::unprocessable(format!("迁移失败：{error}")))?;
     let database = target.stats().await.map_err(ApiResponse::internal)?;
+    target.pool().close().await;
     crate::config::update_database_url(&state.config_path, &target_url).map_err(|error| {
         // The copy already succeeded, so a bare 500 would make the admin think
         // nothing happened and possibly retry against a half-switched setup.
@@ -889,14 +919,7 @@ pub async fn database_restore(
     Query(input): Query<DatabaseRestoreInput>,
     request: Request,
 ) -> Result<Response, ApiResponse> {
-    let filename = input.filename.trim();
-    if filename.is_empty()
-        || filename.chars().count() > 255
-        || filename.contains('/')
-        || filename.contains('\\')
-        || filename.chars().any(char::is_control)
-        || !filename.to_ascii_lowercase().ends_with(".zip")
-    {
+    if validate_zip_filename(&input.filename).is_none() {
         return Err(ApiResponse::bad_request("请选择有效的数据库备份 ZIP"));
     }
     if request
@@ -1034,6 +1057,12 @@ fn validate_server(input: &ServerInput) -> Result<(), &'static str> {
     {
         return Err("流量重置时区无效，请使用 UTC、Asia/Shanghai 等 IANA 时区名称");
     }
+    if input
+        .expires_at
+        .is_some_and(|value| !(-62_135_596_800..=253_402_300_799).contains(&value))
+    {
+        return Err("到期时间无效");
+    }
     if input.network_interface.chars().count() > 160 || !valid_agent_mirror(&input.agent_mirror) {
         return Err("网卡或 Agent 下载地址无效");
     }
@@ -1170,6 +1199,11 @@ async fn validate_settings(
     {
         return Err(ApiResponse::bad_request("活动主题不存在"));
     }
+    if input.notification_timezone.as_deref().is_some_and(|value| {
+        value.trim().is_empty() || value.trim().parse::<chrono_tz::Tz>().is_err()
+    }) {
+        return Err(ApiResponse::bad_request("站点设置格式无效"));
+    }
     let site_key = submitted_secret(
         input.turnstile_site_key.as_deref(),
         &current.turnstile_site_key,
@@ -1178,6 +1212,9 @@ async fn validate_settings(
         input.turnstile_secret_key.as_deref(),
         &current.turnstile_secret_key,
     );
+    if site_key.len() > 512 || secret_key.len() > 512 {
+        return Err(ApiResponse::bad_request("站点设置格式无效"));
+    }
     if site_key.is_empty() != secret_key.is_empty() {
         return Err(ApiResponse::bad_request(
             "Turnstile Site Key 和 Secret Key 必须同时填写或同时留空",
@@ -1218,15 +1255,27 @@ fn valid_agent_mirror(value: &str) -> bool {
     if value.is_empty() {
         return true;
     }
+    if value.len() > 1000
+        || !value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"._:/-[]".contains(&byte))
+    {
+        return false;
+    }
     Url::parse(value).is_ok_and(|url| {
+        let is_local_http = url.scheme() == "http"
+            && match url.host() {
+                Some(url::Host::Domain(host)) => host.eq_ignore_ascii_case("localhost"),
+                Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+                Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+                None => false,
+            };
         url.host_str().is_some()
             && url.username().is_empty()
             && url.password().is_none()
             && url.query().is_none()
             && url.fragment().is_none()
-            && (url.scheme() == "https"
-                || url.scheme() == "http"
-                    && matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "::1")))
+            && (url.scheme() == "https" || is_local_http)
     })
 }
 

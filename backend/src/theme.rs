@@ -252,17 +252,7 @@ fn sanitize_relative(value: &str) -> Result<&str> {
 }
 
 async fn bounded_body(response: reqwest::Response, limit: usize, message: &str) -> Result<Vec<u8>> {
-    if response
-        .content_length()
-        .is_some_and(|length| length > limit as u64)
-    {
-        anyhow::bail!(message.to_string());
-    }
-    let body = response.bytes().await?;
-    if body.len() > limit {
-        anyhow::bail!(message.to_string());
-    }
-    Ok(body.to_vec())
+    crate::read_bounded_body(response, limit, message).await
 }
 
 fn rewrite_index(html: &str, prefix: &str) -> String {
@@ -410,8 +400,10 @@ fn install_archive_blocking(theme_dir: &Path, id: &str, archive: Vec<u8>) -> Res
                 .write(true)
                 .create_new(true)
                 .open(&output_path)?;
+            let remaining_budget =
+                ARCHIVE_FILE_MAX_BYTES.min(EXTRACTED_MAX_BYTES.saturating_sub(extracted));
             let written = std::io::copy(
-                &mut (&mut entry).take(ARCHIVE_FILE_MAX_BYTES.saturating_add(1)),
+                &mut (&mut entry).take(remaining_budget.saturating_add(1)),
                 &mut output,
             )?;
             if written > ARCHIVE_FILE_MAX_BYTES

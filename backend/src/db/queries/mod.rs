@@ -50,11 +50,13 @@ mod themes;
 mod totp;
 mod webhook;
 
+#[cfg(test)]
+pub use alerts::PendingAlertNotification;
 pub use alerts::{
-    AlertNotification, AlertObservation, PendingAlertNotification, complete_notification,
-    create_alert_rule, delete_alert_rule, delivered_notification_channels, evaluate_resource_rules,
-    list_alert_rules, mark_notification_delivered, next_notification, record_alert,
-    retry_notification, update_alert_rule,
+    AlertNotification, AlertObservation, complete_notification, create_alert_rule,
+    delete_alert_rule, delivered_notification_channels, evaluate_resource_rules, list_alert_rules,
+    mark_notification_delivered, next_notification, record_alert, retry_notification,
+    update_alert_rule,
 };
 pub use exchange::{
     ExchangeSnapshot, exchange_snapshot, mark_exchange_attempt, upsert_exchange_snapshot,
@@ -62,8 +64,11 @@ pub use exchange::{
 #[cfg(test)]
 pub use history::HISTORY_AGGREGATE_COLUMNS;
 pub use history::history;
+#[cfg(test)]
 pub use ingest::save_agent_batch;
-pub(crate) use ingest::{agent_traffic_state, apply_traffic, valid_agent_report};
+pub(crate) use ingest::{
+    agent_traffic_state, apply_traffic, save_agent_batch_at, valid_agent_report,
+};
 pub use latency::{
     create_latency_task, delete_latency_task, latency_history, latency_task_server_ids,
     list_latency_tasks, update_latency_task,
@@ -79,7 +84,9 @@ pub use servers::{
     delete_server, delete_servers, list_servers, list_servers_with_live, public_server_exists,
     renew_expired_servers, reorder_servers, rotate_agent_token, server_name, update_server,
 };
-pub use telegram::{raw_telegram_settings, save_telegram_settings, telegram_settings};
+pub use telegram::{
+    raw_telegram_settings, resolve_telegram_settings, save_telegram_settings, telegram_settings,
+};
 pub use themes::{
     cleanup_theme_previews, create_theme, create_theme_preview, delete_theme, list_themes,
     set_active_theme, theme_asset, theme_exists, theme_preview_url, theme_resolved_url,

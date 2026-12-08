@@ -6,8 +6,8 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 
 pub const VERSION: &str = match option_env!("NODEFLARE_VERSION") {
-    Some(version) => version,
-    None => env!("CARGO_PKG_VERSION"),
+    Some(version) if !version.is_empty() => version,
+    _ => env!("CARGO_PKG_VERSION"),
 };
 
 #[derive(Debug, Parser)]
@@ -192,7 +192,10 @@ fn replace_assignment(path: &Path, key: &str, replacement: &str) -> Result<bool>
         return Ok(false);
     }
 
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
     let permissions = std::fs::metadata(path)?.permissions();
     let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
     temporary.write_all(output.as_bytes())?;
@@ -214,9 +217,41 @@ pub fn update_database_url(path: &Path, database_url: &str) -> Result<()> {
     }
     let escaped = database_url.replace('\\', "\\\\").replace('"', "\\\"");
     let replacement = format!("database_url = \"{escaped}\"");
-    if !replace_assignment(path, "database_url", &replacement)? {
-        anyhow::bail!("database_url is missing from configuration");
+    if replace_assignment(path, "database_url", &replacement)? {
+        return Ok(());
     }
+    // `database_url` is optional in `config.toml` (defaults to SQLite). If the
+    // file omits it (or already contains the exact line), append it when absent.
+    let content = std::fs::read_to_string(path)
+        .with_context(|| format!("failed to read configuration {}", path.display()))?;
+    let already_present = content.lines().any(|line| {
+        let trimmed = line.trim_start();
+        !trimmed.starts_with('#')
+            && trimmed
+                .strip_prefix("database_url")
+                .is_some_and(|rest| rest.trim_start().starts_with('='))
+    });
+    if already_present {
+        return Ok(());
+    }
+    let mut output = content;
+    if !output.is_empty() && !output.ends_with('\n') {
+        output.push('\n');
+    }
+    output.push_str(&replacement);
+    output.push('\n');
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let permissions = std::fs::metadata(path)?.permissions();
+    let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
+    temporary.write_all(output.as_bytes())?;
+    temporary.as_file().sync_all()?;
+    std::fs::set_permissions(temporary.path(), permissions)?;
+    temporary
+        .persist(path)
+        .map_err(|error| anyhow::anyhow!(error.error))?;
     Ok(())
 }
 

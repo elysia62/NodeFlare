@@ -12,11 +12,11 @@ use std::collections::HashMap;
 use std::fs::OpenOptions;
 use std::path::PathBuf;
 use std::str::FromStr;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 pub const SECRET_MASK: &str = "********";
-const PASSWORD_SCHEME: &str = "argon2-client-pbkdf2-v1";
+pub(crate) const PASSWORD_SCHEME: &str = "argon2-client-pbkdf2-v1";
 /// 通知时间默认使用北京时间（UTC+8），与大多数国内用户的阅读习惯一致。
 pub const DEFAULT_NOTIFICATION_TIMEZONE: &str = "Asia/Shanghai";
 const SESSION_ACTIVITY_WRITE_INTERVAL_SECONDS: i64 = 60;
@@ -170,9 +170,28 @@ impl Database {
                     .await?;
             }
             DatabaseKind::Postgres => {
-                sqlx::query("VACUUM (FULL, ANALYZE)")
-                    .execute(&self.pool)
-                    .await?;
+                // Vacuum NodeFlare's own tables without FULL so reclamation does
+                // not take database-wide ACCESS EXCLUSIVE locks, require 2x disk
+                // space, or emit permission warnings on system catalogs.
+                for table in [
+                    "metric_history",
+                    "latency_results",
+                    "server_latest_state",
+                    "server_traffic_state",
+                    "remote_tasks",
+                    "notification_outbox",
+                    "notification_deliveries",
+                    "alert_states",
+                    "sessions",
+                    "dashboard_proofs",
+                    "theme_previews",
+                    "servers",
+                ] {
+                    let statement = format!("VACUUM (ANALYZE) {table}");
+                    sqlx::query(sqlx::AssertSqlSafe(statement.as_str()))
+                        .execute(&self.pool)
+                        .await?;
+                }
             }
         }
         Ok(())
@@ -213,6 +232,14 @@ impl Database {
         Ok(())
     }
 
+    pub async fn begin_write(&self) -> Result<sqlx::Transaction<'_, sqlx::Any>> {
+        if self.is_postgres() {
+            Ok(self.pool.begin().await?)
+        } else {
+            Ok(self.pool.begin_with("BEGIN IMMEDIATE").await?)
+        }
+    }
+
     /// Translates SQLite-style `?` placeholders to PostgreSQL `$N`.
     ///
     /// Placeholders inside single-quoted literals or double-quoted identifiers
@@ -222,14 +249,22 @@ impl Database {
         if self.kind == DatabaseKind::Sqlite {
             return statement;
         }
-        static TRANSLATED: OnceLock<Mutex<HashMap<&'static str, &'static str>>> = OnceLock::new();
-        let translated = TRANSLATED.get_or_init(|| Mutex::new(HashMap::new()));
-        let mut translated = translated.lock().expect("SQL translation lock poisoned");
-        if let Some(value) = translated.get(statement) {
+        static TRANSLATED: OnceLock<std::sync::RwLock<HashMap<(usize, usize), &'static str>>> =
+            OnceLock::new();
+        let key = (statement.as_ptr() as usize, statement.len());
+        let cache = TRANSLATED.get_or_init(|| std::sync::RwLock::new(HashMap::new()));
+        if let Some(value) = cache
+            .read()
+            .expect("SQL translation lock poisoned")
+            .get(&key)
+        {
             return value;
         }
         let output = Box::leak(translate_placeholders(statement).into_boxed_str());
-        translated.insert(statement, output);
+        cache
+            .write()
+            .expect("SQL translation lock poisoned")
+            .insert(key, output);
         output
     }
 
@@ -360,12 +395,14 @@ pub async fn connect(database_url: &str) -> Result<Database> {
     if kind == DatabaseKind::Sqlite {
         options = options.after_connect(|connection, _| {
             Box::pin(async move {
+                // Configure busy_timeout first so subsequent WAL/PRAGMA statements
+                // on lazily created pool connections wait instead of failing with SQLITE_BUSY.
                 for statement in [
+                    "PRAGMA busy_timeout = 10000",
                     "PRAGMA auto_vacuum = INCREMENTAL",
                     "PRAGMA foreign_keys = ON",
                     "PRAGMA journal_mode = WAL",
                     "PRAGMA synchronous = NORMAL",
-                    "PRAGMA busy_timeout = 10000",
                 ] {
                     sqlx::query(statement).execute(&mut *connection).await?;
                 }

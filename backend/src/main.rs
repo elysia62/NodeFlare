@@ -31,6 +31,31 @@ use tower_http::compression::CompressionLayer;
 use tower_http::compression::predicate::{DefaultPredicate, NotForContentType, Predicate};
 use tower_http::trace::TraceLayer;
 
+pub(crate) async fn read_bounded_body(
+    mut response: reqwest::Response,
+    limit: usize,
+    too_large_message: &str,
+) -> Result<Vec<u8>> {
+    if response
+        .content_length()
+        .is_some_and(|length| length > limit as u64)
+    {
+        anyhow::bail!("{too_large_message}");
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(reqwest::Error::without_url)?
+    {
+        if bytes.len().saturating_add(chunk.len()) > limit {
+            anyhow::bail!("{too_large_message}");
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
+}
+
 pub struct AppState {
     pub db: db::Database,
     pub config: config::Config,
@@ -39,6 +64,7 @@ pub struct AppState {
     pub http: reqwest::Client,
     pub webhook_http: reqwest::Client,
     pub agents: RwLock<HashMap<String, websocket::AgentConnection>>,
+    pub server_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     pub last_agent_reports: RwLock<HashMap<String, i64>>,
     pub live_reports: RwLock<HashMap<String, models::AgentReport>>,
     pub started_at: i64,
@@ -57,11 +83,22 @@ pub struct AppState {
 }
 
 impl AppState {
+    pub async fn server_lock(&self, server_id: &str) -> Arc<Mutex<()>> {
+        let mut locks = self.server_locks.lock().await;
+        if locks.len() > 4096 {
+            locks.retain(|_, lock| Arc::strong_count(lock) > 1);
+        }
+        locks
+            .entry(server_id.to_string())
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
+    }
+
     pub async fn disconnect_agents(&self) {
         let agents = std::mem::take(&mut *self.agents.write().await);
         self.live_reports.write().await.clear();
         for connection in agents.into_values() {
-            let _ = connection.sender.try_send(websocket::AgentCommand::Close);
+            connection.signal_close();
         }
     }
 
@@ -92,7 +129,7 @@ impl AppState {
         let connection = self.agents.write().await.remove(server_id);
         self.live_reports.write().await.remove(server_id);
         if let Some(connection) = connection {
-            let _ = connection.sender.try_send(websocket::AgentCommand::Close);
+            connection.signal_close();
         }
     }
 
@@ -194,6 +231,7 @@ async fn main() -> Result<()> {
         http,
         webhook_http: webhook::client()?,
         agents: RwLock::new(HashMap::new()),
+        server_locks: Mutex::new(HashMap::new()),
         last_agent_reports: RwLock::new(HashMap::new()),
         live_reports: RwLock::new(HashMap::new()),
         started_at: db::now(),
@@ -245,6 +283,23 @@ async fn main() -> Result<()> {
             post(routes::admin::database_restore),
         )
         .layer(axum_middleware::from_fn(middleware::finish_maintenance))
+        .layer(axum_middleware::from_fn_with_state(
+            Arc::clone(&state),
+            middleware::auth_middleware,
+        ));
+
+    // Routes that do slow external HTTP or large uploads manage their own
+    // `database_activity` guards so they never stall maintenance or trigger 503s.
+    let long_io_admin = Router::new()
+        .route("/api/admin/themes", post(routes::admin::themes_post))
+        .route(
+            "/api/admin/themes/upload",
+            post(routes::admin::themes_upload),
+        )
+        .route(
+            "/api/admin/exchange-rates/refresh",
+            post(routes::admin::exchange_refresh),
+        )
         .layer(axum_middleware::from_fn_with_state(
             Arc::clone(&state),
             middleware::auth_middleware,
@@ -323,14 +378,7 @@ async fn main() -> Result<()> {
             "/api/admin/webhooks/{preset}/test",
             post(routes::admin::webhook_test),
         )
-        .route(
-            "/api/admin/themes",
-            get(routes::admin::themes_get).post(routes::admin::themes_post),
-        )
-        .route(
-            "/api/admin/themes/upload",
-            post(routes::admin::themes_upload),
-        )
+        .route("/api/admin/themes", get(routes::admin::themes_get))
         .route(
             "/api/admin/themes/{id}/activate",
             post(routes::admin::theme_activate),
@@ -346,10 +394,6 @@ async fn main() -> Result<()> {
         .route(
             "/api/admin/theme-settings",
             get(routes::admin::theme_settings),
-        )
-        .route(
-            "/api/admin/exchange-rates/refresh",
-            post(routes::admin::exchange_refresh),
         )
         .route("/api/admin/database", get(routes::admin::database_stats))
         .route(
@@ -385,6 +429,7 @@ async fn main() -> Result<()> {
                 Arc::clone(&state),
                 middleware::database_activity,
             ))
+            .merge(long_io_admin)
             .merge(maintenance)
             .layer(TraceLayer::new_for_http())
             // Compression sits above the response-generating layers so frontend
@@ -423,19 +468,27 @@ fn spawn_notifications(state: Arc<AppState>) {
                 _ = interval.tick() => {},
                 () = state.notification_wake.notified() => {},
             }
-            // Release the activity guard between messages so maintenance can proceed.
-            let Ok(_activity) = state.database_activity.write() else {
-                continue;
-            };
-            let settings = match db::load_settings(&state.db).await {
-                Ok(settings) if !settings.notification_enabled => continue,
-                Ok(settings) => settings,
-                Err(error) => {
-                    tracing::error!(%error, "notification settings load failed");
+            let settings = {
+                let Ok(_activity) = state.database_activity.read() else {
                     continue;
+                };
+                match db::load_settings(&state.db).await {
+                    Ok(settings) if !settings.notification_enabled => continue,
+                    Ok(settings) => settings,
+                    Err(error) => {
+                        tracing::error!(%error, "notification settings load failed");
+                        continue;
+                    }
                 }
             };
-            match notify::deliver_next(&state.db, &settings, &state.http, &state.webhook_http).await
+            match notify::deliver_next_with_activity(
+                &state.db,
+                Some(&state.database_activity),
+                &settings,
+                &state.http,
+                &state.webhook_http,
+            )
+            .await
             {
                 Ok(true) => state.notification_wake.notify_one(),
                 Ok(false) => {}
@@ -454,39 +507,42 @@ fn spawn_maintenance(state: Arc<AppState>) {
         let mut next_renewal = tokio::time::Instant::now();
         loop {
             interval.tick().await;
-            let _maintenance = state.database_maintenance.lock().await;
-            let Ok(_activity) = state.database_activity.write() else {
-                continue;
-            };
-            if tokio::time::Instant::now() >= next_renewal {
-                if let Err(error) = db::queries::renew_expired_servers(&state.db, db::now()).await {
-                    tracing::error!(%error, "automatic server renewal failed");
-                }
-                next_renewal =
-                    tokio::time::Instant::now() + std::time::Duration::from_secs(12 * 60 * 60);
-            }
-            if let Err(error) = db::cleanup_auth(&state.db).await {
-                tracing::error!(%error, "session cleanup failed");
-            }
-            if let Err(error) = db::queries::cleanup_theme_previews(&state.db).await {
-                tracing::error!(%error, "theme preview cleanup failed");
-            }
-            let settings = match db::load_settings(&state.db).await {
-                Ok(settings) => settings,
-                Err(error) => {
-                    tracing::error!(%error, "maintenance settings load failed");
+            {
+                let _maintenance = state.database_maintenance.lock().await;
+                let Ok(_activity) = state.database_activity.write() else {
                     continue;
+                };
+                if tokio::time::Instant::now() >= next_renewal {
+                    if let Err(error) =
+                        db::queries::renew_expired_servers(&state.db, db::now()).await
+                    {
+                        tracing::error!(%error, "automatic server renewal failed");
+                    }
+                    next_renewal =
+                        tokio::time::Instant::now() + std::time::Duration::from_secs(12 * 60 * 60);
                 }
-            };
-            let last_reports = state.last_agent_reports.read().await.clone();
-            if let Err(error) =
-                notify::run_periodic(&state.db, &settings, &last_reports, state.started_at).await
-            {
-                tracing::error!(%error, "notification maintenance failed");
-            }
-            state.notification_wake.notify_one();
-            maintenance_runs = maintenance_runs.wrapping_add(1);
-            {
+                if let Err(error) = db::cleanup_auth(&state.db).await {
+                    tracing::error!(%error, "session cleanup failed");
+                }
+                if let Err(error) = db::queries::cleanup_theme_previews(&state.db).await {
+                    tracing::error!(%error, "theme preview cleanup failed");
+                }
+                let settings = match db::load_settings(&state.db).await {
+                    Ok(settings) => settings,
+                    Err(error) => {
+                        tracing::error!(%error, "maintenance settings load failed");
+                        continue;
+                    }
+                };
+                let last_reports = state.last_agent_reports.read().await.clone();
+                if let Err(error) =
+                    notify::run_periodic(&state.db, &settings, &last_reports, state.started_at)
+                        .await
+                {
+                    tracing::error!(%error, "notification maintenance failed");
+                }
+                state.notification_wake.notify_one();
+                maintenance_runs = maintenance_runs.wrapping_add(1);
                 if let Err(error) =
                     db::queries::cleanup_database(&state.db, settings.history_retention_days).await
                 {
@@ -508,7 +564,16 @@ fn spawn_maintenance(state: Arc<AppState>) {
                     tracing::error!(%error, "incremental database reclaim failed");
                 }
             }
-            if let Err(error) = exchange::refresh(&state.db, &state.http, false).await {
+            // Refresh exchange rates outside maintenance/activity locks so slow
+            // external HTTP never returns 503 to admin maintenance actions.
+            if let Err(error) = exchange::refresh(
+                &state.db,
+                Some(&state.database_activity),
+                &state.http,
+                false,
+            )
+            .await
+            {
                 tracing::warn!(%error, "scheduled exchange-rate refresh failed");
             }
         }

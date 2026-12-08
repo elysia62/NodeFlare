@@ -25,22 +25,33 @@ pub async fn current(db: &Database) -> Result<ExchangeRatesView> {
 
 pub async fn refresh(
     db: &Database,
+    activity: Option<&crate::activity::DatabaseActivity>,
     client: &reqwest::Client,
     force: bool,
 ) -> Result<ExchangeRatesView> {
     let current = db::now();
-    let snapshot = queries::exchange_snapshot(db, BASE).await?;
-    let due = force
-        || snapshot.as_ref().is_none_or(|snapshot| {
-            (snapshot.fetched_at <= 0
-                || current.saturating_sub(snapshot.fetched_at) >= REFRESH_INTERVAL)
-                && (snapshot.attempted_at <= 0
-                    || current.saturating_sub(snapshot.attempted_at) >= RETRY_INTERVAL)
-        });
-    if !due {
-        return Ok(view(snapshot, current));
+    {
+        let _guard = match activity {
+            Some(activity) => match activity.write() {
+                Ok(guard) => Some(guard),
+                Err(_) => return current_view(db).await,
+            },
+            None => None,
+        };
+        let snapshot = queries::exchange_snapshot(db, BASE).await?;
+        let due = force
+            || snapshot.as_ref().is_none_or(|snapshot| {
+                (snapshot.fetched_at <= 0
+                    || current.saturating_sub(snapshot.fetched_at) >= REFRESH_INTERVAL)
+                    && (snapshot.attempted_at <= 0
+                        || current.saturating_sub(snapshot.attempted_at) >= RETRY_INTERVAL)
+            });
+        if !due {
+            return Ok(view(snapshot, current));
+        }
+        queries::mark_exchange_attempt(db, BASE, current).await?;
     }
-    queries::mark_exchange_attempt(db, BASE, current).await?;
+    // External HTTP fetches run without holding database activity or maintenance locks.
     let fetched = match fetch_json(client, PRIMARY_URL).await {
         Ok(value) => parse_er_api(&value),
         Err(error) => {
@@ -55,6 +66,13 @@ pub async fn refresh(
     };
     let mut rates = default_rates();
     rates.extend(fetched.rates);
+    let _guard = match activity {
+        Some(activity) => match activity.write() {
+            Ok(guard) => Some(guard),
+            Err(_) => anyhow::bail!("database is under maintenance"),
+        },
+        None => None,
+    };
     queries::upsert_exchange_snapshot(
         db,
         BASE,
@@ -79,16 +97,8 @@ async fn fetch_json(client: &reqwest::Client, url: &str) -> Result<Value> {
         .send()
         .await?
         .error_for_status()?;
-    if response
-        .content_length()
-        .is_some_and(|length| length > MAX_BODY as u64)
-    {
-        anyhow::bail!("exchange-rate response is too large");
-    }
-    let body = response.bytes().await?;
-    if body.len() > MAX_BODY {
-        anyhow::bail!("exchange-rate response is too large");
-    }
+    let body =
+        crate::read_bounded_body(response, MAX_BODY, "exchange-rate response is too large").await?;
     Ok(serde_json::from_slice(&body)?)
 }
 
