@@ -109,7 +109,7 @@ pub(crate) async fn save_agent_batch_at(
         });
     }
 
-    let mut traffic = load_traffic_state(db, &mut transaction, &identity.server_id).await?;
+    let mut traffic = load_traffic_state(db, &mut *transaction, &identity.server_id).await?;
     // Read once under the transaction's write lock. A previous flush may have
     // cleared the corrections while the connection still holds the old identity.
     let mut identity = identity.clone();
@@ -203,7 +203,7 @@ pub(crate) async fn save_agent_batch_at(
 
 pub(crate) use nodeflare_telemetry::valid_report as valid_agent_report;
 
-pub(crate) async fn load_traffic_state_with<'e, E>(
+pub(crate) async fn load_traffic_state<'e, E>(
     db: &Database,
     executor: E,
     server_id: &str,
@@ -236,14 +236,6 @@ where
     .map_err(Into::into)
 }
 
-pub(crate) async fn load_traffic_state(
-    db: &Database,
-    transaction: &mut Transaction<'_, Any>,
-    server_id: &str,
-) -> Result<TrafficState> {
-    load_traffic_state_with(db, &mut **transaction, server_id).await
-}
-
 /// 读取节点当前的手动校准量。与连接上的缓存分开取，保证账期切换后
 /// 的清零能立刻被后续批次看到。
 async fn load_corrections(
@@ -266,7 +258,7 @@ async fn load_corrections(
 }
 
 pub(crate) async fn agent_traffic_state(db: &Database, server_id: &str) -> Result<TrafficState> {
-    load_traffic_state_with(db, db.pool(), server_id).await
+    load_traffic_state(db, db.pool(), server_id).await
 }
 
 /// 把一批上报折算成"本周期已用流量"，并把结果写回 report 的累计字段。

@@ -28,9 +28,6 @@ jobs:
       version: ${{ steps.version.outputs.version }}
       release: ${{ steps.version.outputs.release }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
       - id: version
         name: Resolve release version
         shell: bash
@@ -688,7 +685,6 @@ jobs:
       id-token: write
     env:
       NODEFLARE_VERSION: ${{ needs.metadata.outputs.version }}
-      VITE_NODEFLARE_VERSION: ${{ needs.metadata.outputs.version }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

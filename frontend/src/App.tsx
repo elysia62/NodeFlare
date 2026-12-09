@@ -104,7 +104,18 @@ function HomeView() {
         <div className="dashboard-loading"><span className="loading-ring" aria-hidden="true" /><p>{ui(locale, "加载中…", "Loading…")}</p></div>
       ) : visible.length ? (
         <section className={`node-grid ${carrierLatency ? "carrier-latency" : ""}`}>
-          {visible.map((server) => <NodeCard key={server.id} server={server} status={nodeStatuses[server.id] ?? "pending"} config={config} liveConnected={liveConnected} liveLatencyResults={liveMetrics[server.id]?.latencyResults} onOpen={openServer} />)}
+          {visible.map((server) => (
+            <NodeCard
+              key={server.id}
+              server={server}
+              status={nodeStatuses[server.id] ?? "pending"}
+              config={config}
+              liveConnected={liveConnected}
+              liveLatencyResults={liveMetrics[server.id]?.latencyResults}
+              demo={demoMode}
+              onOpen={openServer}
+            />
+          ))}
         </section>
       ) : !error ? (
         <div className="empty-state"><strong>{servers.length ? ui(locale, "没有匹配的节点", "No matching servers") : ui(locale, "尚未添加节点", "No servers added")}</strong></div>

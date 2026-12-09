@@ -24,11 +24,10 @@ step() {
 
 # Frontend
 step "lint（前端）" bun run lint:frontend
-step "类型检查（前端）" bun run --cwd frontend tsc -b
 step "测试（前端）" bun test --cwd frontend
 step "检查 TypeScript 脚本和主题资源" bun run check:typescript
 step "类型检查（E2E）" bun run test:e2e:types
-step "构建（前端）" bun run build:frontend
+step "构建与类型检查（前端）" bun run build:frontend
 
 # Shell 与 PowerShell 语法
 step "语法检查（shell）" sh -c '

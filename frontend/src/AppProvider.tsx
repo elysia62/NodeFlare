@@ -46,7 +46,6 @@ interface AppState {
   setError: (message: string) => void;
   access: Access;
   dark: boolean;
-  blur: boolean;
   background: string;
   carrierLatency: boolean;
   toggleTheme: () => void;
@@ -111,11 +110,11 @@ export function AppProvider({ children }: { children: ReactNode }) {
     || /^\/__theme-preview\/[a-f0-9]+\/?$/.test(window.location.pathname);
   useFavicon(configReady ? config.logo_url : undefined);
 
-  const [reloadQueue] = useState(() => createRefreshQueue(async (quiet) => {
+  const [reload] = useState(() => createRefreshQueue(async (quiet) => {
     if (!quiet) setLoading(true);
     if (demoMode) {
       setConfig(demoViewConfig);
-      setConfigReady(true);
+      serversRef.current = demoServers;
       setServers(demoServers);
       setExchangeRates(demoExchangeRates);
       setError("");
@@ -129,6 +128,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       setApiLocale(result.config.locale);
       setConfig(result.config);
       setConfigReady(true);
+      // WebSocket callbacks can run before React commits the snapshot.
       serversRef.current = result.servers;
       setServers(result.servers);
       setExchangeRates(result.exchange_rates);
@@ -155,10 +155,6 @@ export function AppProvider({ children }: { children: ReactNode }) {
     }
   }));
 
-  const reload = useCallback((quiet = false): Promise<void> => {
-    return reloadQueue(quiet);
-  }, [reloadQueue]);
-
   const login = useCallback(async (username: string, password: string, turnstileToken: string, totpCode: string) => {
     const derived = await derivePassword(password, config.password_client_salt, config.locale);
     await api.login(username.trim(), derived, turnstileToken, totpCode);
@@ -175,7 +171,6 @@ export function AppProvider({ children }: { children: ReactNode }) {
   useEffect(() => { void reload(); }, [reload]);
 
   useEffect(() => {
-    serversRef.current = servers;
     setLiveMetrics((current) => pruneLiveMetrics(current, servers));
   }, [servers]);
 
@@ -319,7 +314,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
   // 从详情页回到看板时补一次快照。详情页的 WS 只订阅单节点，
   // 看板快照可能已超过 30s 宽限期；不补的话所有卡片会闪"待刷新"。
   // 统一放在 selectedId 变化处，goHome()、浏览器后退、直接改 URL 都能覆盖。
-  const previousSelectedRef = useRef<string | null>(routeServerId());
+  const previousSelectedRef = useRef(selectedId);
   useEffect(() => {
     const wasDetail = previousSelectedRef.current !== null;
     previousSelectedRef.current = selectedId;
@@ -415,17 +410,16 @@ export function AppProvider({ children }: { children: ReactNode }) {
     setError,
     access,
     dark,
-    blur,
     background,
     carrierLatency,
     toggleTheme,
     selectedId,
     openServer,
     goHome,
-    reload: () => reload(),
+    reload,
     login,
     verify,
-  }), [access, background, blur, carrierLatency, config, configReady, dark, error, exchangeRates, goHome, liveConnected, liveMetrics, liveServers, loading, login, nodeStatuses, openServer, reload, selectedId, toggleTheme, verify]);
+  }), [access, background, carrierLatency, config, configReady, dark, error, exchangeRates, goHome, liveConnected, liveMetrics, liveServers, loading, login, nodeStatuses, openServer, reload, selectedId, toggleTheme, verify]);
 
   return <AppContext.Provider value={value}>{children}</AppContext.Provider>;
 }

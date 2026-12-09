@@ -259,49 +259,34 @@ fn traffic_milestones(start: i64) -> Vec<i64> {
     milestones
 }
 
-#[cfg(test)]
 pub async fn deliver_next(
     db: &Database,
+    activity: &crate::activity::DatabaseActivity,
     settings: &Settings,
     client: &reqwest::Client,
     webhook_client: &reqwest::Client,
 ) -> Result<bool> {
-    deliver_next_with_activity(db, None, settings, client, webhook_client).await
-}
-
-pub async fn deliver_next_with_activity(
-    db: &Database,
-    activity: Option<&crate::activity::DatabaseActivity>,
-    settings: &Settings,
-    client: &reqwest::Client,
-    webhook_client: &reqwest::Client,
-) -> Result<bool> {
-    let (telegram, webhooks, notification, completed) = {
-        let _guard = match activity {
-            Some(activity) => match activity.read() {
-                Ok(guard) => Some(guard),
-                Err(_) => return Ok(false),
-            },
-            None => None,
-        };
-        let telegram = queries::raw_telegram_settings(db)
-            .await?
-            .filter(|settings| settings.enabled);
-        let webhooks = queries::list_raw_webhook_settings(db)
-            .await?
-            .into_iter()
-            .filter(|settings| settings.enabled)
-            .map(|settings| (settings.preset.as_str(), settings))
-            .collect::<std::collections::BTreeMap<_, _>>();
-        if telegram.is_none() && webhooks.is_empty() {
-            return Ok(false);
-        }
-        let Some(notification) = queries::next_notification(db).await? else {
-            return Ok(false);
-        };
-        let completed = queries::delivered_notification_channels(db, &notification.id).await?;
-        (telegram, webhooks, notification, completed)
+    // Requests have a ten-second timeout. Keep the activity guard until their
+    // receipts are committed so maintenance cannot copy or restore a stale outbox.
+    let Ok(_guard) = activity.write() else {
+        return Ok(false);
     };
+    let telegram = queries::raw_telegram_settings(db)
+        .await?
+        .filter(|settings| settings.enabled);
+    let webhooks = queries::list_raw_webhook_settings(db)
+        .await?
+        .into_iter()
+        .filter(|settings| settings.enabled)
+        .map(|settings| (settings.preset.as_str(), settings))
+        .collect::<std::collections::BTreeMap<_, _>>();
+    if telegram.is_none() && webhooks.is_empty() {
+        return Ok(false);
+    }
+    let Some(notification) = queries::next_notification(db).await? else {
+        return Ok(false);
+    };
+    let completed = queries::delivered_notification_channels(db, &notification.id).await?;
     let channels = telegram
         .as_ref()
         .map(|_| "telegram")
@@ -316,8 +301,6 @@ pub async fn deliver_next_with_activity(
     let telegram_ref = telegram.as_ref();
     let webhooks_ref = &webhooks;
     let notification_ref = &notification;
-    // Outbound Telegram/Webhook HTTP runs without holding database activity locks
-    // so database maintenance is never blocked by slow external endpoints.
     let results = futures_util::future::join_all(channels.into_iter().map(|channel| async move {
         let outcome = match channel {
             "telegram" => {
@@ -351,13 +334,6 @@ pub async fn deliver_next_with_activity(
     }))
     .await;
 
-    let _guard = match activity {
-        Some(activity) => match activity.write() {
-            Ok(guard) => Some(guard),
-            Err(_) => return Ok(false),
-        },
-        None => None,
-    };
     let mut first_error = None;
     for (channel, outcome) in results {
         match outcome {
@@ -640,13 +616,23 @@ mod tests {
         let received = Arc::new(Mutex::new(Vec::new()));
         let captured = received.clone();
         let fail_discord = Arc::new(AtomicBool::new(true));
+        let arrived = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let request_arrived = arrived.clone();
+        let release_request = release.clone();
         let app = Router::new().route(
             "/{channel}",
             post(
                 move |Path(channel): Path<String>, Json(body): Json<serde_json::Value>| {
                     captured.lock().unwrap().push((channel.clone(), body));
                     let fail = channel == "discord" && fail_discord.swap(false, Ordering::Relaxed);
+                    let arrived = request_arrived.clone();
+                    let release = release_request.clone();
                     async move {
+                        if fail {
+                            arrived.notify_one();
+                            release.notified().await;
+                        }
                         if fail {
                             StatusCode::SERVICE_UNAVAILABLE.into_response()
                         } else {
@@ -708,23 +694,34 @@ mod tests {
             .unwrap();
         let http = reqwest::Client::builder().no_proxy().build().unwrap();
         let settings = crate::db::load_settings(&db).await.unwrap();
-        assert!(
-            !super::deliver_next(&db, &settings, &http, &http)
-                .await
-                .unwrap()
-        );
-        assert_eq!(
-            crate::db::queries::delivered_notification_channels(&db, &pending.id)
-                .await
-                .unwrap(),
-            vec!["bark"]
-        );
+        let activity = crate::activity::DatabaseActivity::default();
+        let delivery = super::deliver_next(&db, &activity, &settings, &http, &http);
+        let maintenance = async {
+            arrived.notified().await;
+            let exclusive = activity.maintenance();
+            tokio::pin!(exclusive);
+            assert!(futures_util::poll!(&mut exclusive).is_pending());
+            release.notify_one();
+            let _guard = exclusive.await.unwrap();
+            assert_eq!(
+                crate::db::queries::delivered_notification_channels(&db, &pending.id)
+                    .await
+                    .unwrap(),
+                vec!["bark"]
+            );
+        };
+        let (delivered, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::join!(delivery, maintenance)
+        })
+        .await
+        .unwrap();
+        assert!(!delivered.unwrap());
         sqlx::query("UPDATE notification_outbox SET next_attempt_at=0")
             .execute(db.pool())
             .await
             .unwrap();
         assert!(
-            super::deliver_next(&db, &settings, &http, &http)
+            super::deliver_next(&db, &activity, &settings, &http, &http)
                 .await
                 .unwrap()
         );

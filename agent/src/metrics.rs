@@ -842,12 +842,7 @@ impl Collector {
         self.slow_at = Instant::now();
     }
 
-    pub(crate) fn collect(
-        &mut self,
-        config: &RuntimeConfig,
-        latency_results: Vec<LatencyResult>,
-        timestamp: i64,
-    ) -> Report {
+    pub(crate) fn collect(&mut self, config: &RuntimeConfig, timestamp: i64) -> Report {
         let sampled_at = Instant::now();
         let elapsed = sampled_at
             .saturating_duration_since(self.previous_at)
@@ -974,7 +969,7 @@ impl Collector {
             },
             disks,
             gpus: self.basic.gpus.clone(),
-            latency_results,
+            latency_results: Vec::new(),
         };
         sanitize_report(&mut report);
         report
@@ -1091,12 +1086,7 @@ impl Collector {
         self.slow_at = Instant::now();
     }
 
-    pub(crate) fn collect(
-        &mut self,
-        config: &RuntimeConfig,
-        latency_results: Vec<LatencyResult>,
-        timestamp: i64,
-    ) -> Report {
+    pub(crate) fn collect(&mut self, config: &RuntimeConfig, timestamp: i64) -> Report {
         let sampled_at = Instant::now();
         let elapsed = sampled_at
             .saturating_duration_since(self.previous_at)
@@ -1183,7 +1173,7 @@ impl Collector {
             disk_utilization: 0.0,
             disks: disk_metrics,
             gpus: self.basic.gpus.clone(),
-            latency_results,
+            latency_results: Vec::new(),
         };
         sanitize_report(&mut report);
         report

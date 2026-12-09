@@ -102,7 +102,8 @@ test.describe("切标签页（真实数据）", () => {
       await expect(card).toHaveClass(/pending|offline/);
     } finally {
       releaseBootstrap();
-      await page.unroute("**/api/bootstrap*");
+      // Finish the released route handler before clearing interception.
+      await page.unrouteAll({ behavior: "wait" });
     }
 
     // 放行刷新后，真实新数据到达应恢复在线

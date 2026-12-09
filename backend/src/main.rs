@@ -126,11 +126,15 @@ impl AppState {
     }
 
     pub async fn disconnect_agent(&self, server_id: &str) {
+        let server_lock = self.server_lock(server_id).await;
+        let _server_guard = server_lock.lock().await;
         let connection = self.agents.write().await.remove(server_id);
-        self.live_reports.write().await.remove(server_id);
         if let Some(connection) = connection {
             connection.signal_close();
+            // Wait for any batch already being published before clearing the cache.
+            drop(connection.ingest.lock().await);
         }
+        self.live_reports.write().await.remove(server_id);
     }
 
     pub async fn send_remote_task(
@@ -485,9 +489,9 @@ fn spawn_notifications(state: Arc<AppState>) {
                     }
                 }
             };
-            match notify::deliver_next_with_activity(
+            match notify::deliver_next(
                 &state.db,
-                Some(&state.database_activity),
+                &state.database_activity,
                 &settings,
                 &state.http,
                 &state.webhook_http,

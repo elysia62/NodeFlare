@@ -164,43 +164,51 @@ impl Config {
     }
 }
 
-fn replace_assignment(path: &Path, key: &str, replacement: &str) -> Result<bool> {
-    let content = std::fs::read_to_string(path)
+fn update_string_setting(path: &Path, key: &str, value: &str, insert: bool) -> Result<bool> {
+    let mut content = std::fs::read_to_string(path)
         .with_context(|| format!("failed to read configuration {}", path.display()))?;
-    let mut output = String::with_capacity(content.len());
-    let mut replaced = false;
-    for segment in content.split_inclusive('\n') {
-        let (line, newline) = segment
-            .strip_suffix('\n')
-            .map_or((segment, ""), |line| (line, "\n"));
-        let trimmed = line.trim_start();
-        let matches = !trimmed.starts_with('#')
-            && trimmed
-                .strip_prefix(key)
-                .is_some_and(|rest| rest.trim_start().starts_with('='));
-        if matches {
-            let indentation = &line[..line.len() - trimmed.len()];
-            output.push_str(indentation);
-            output.push_str(replacement);
-            output.push_str(newline);
-            replaced = true;
-        } else {
-            output.push_str(segment);
+    let root: std::collections::BTreeMap<String, toml::Spanned<toml::Value>> =
+        toml::from_str(&content).context("invalid TOML configuration")?;
+    let assignment = toml::to_string(&std::collections::BTreeMap::from([(key, value)]))?;
+    if let Some(current) = root.get(key) {
+        let current_value = current
+            .get_ref()
+            .as_str()
+            .context("configuration value must be a string")?;
+        if current_value == value {
+            return Ok(false);
         }
-    }
-    if !replaced || output == content {
+        let (_, encoded) = assignment
+            .split_once(" = ")
+            .context("missing serialized TOML value")?;
+        content.replace_range(current.span(), encoded.trim_end_matches('\n'));
+    } else if insert {
+        // Root fields must precede any named tables.
+        let start = if content.starts_with('\u{feff}') {
+            '\u{feff}'.len_utf8()
+        } else {
+            0
+        };
+        content.insert_str(start, &assignment);
+    } else {
         return Ok(false);
     }
 
+    let updated: toml::Table =
+        toml::from_str(&content).context("updated TOML configuration is invalid")?;
+    anyhow::ensure!(
+        updated.get(key).and_then(toml::Value::as_str) == Some(value),
+        "updated value is missing from the TOML root"
+    );
     let parent = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     let permissions = std::fs::metadata(path)?.permissions();
     let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
-    temporary.write_all(output.as_bytes())?;
-    temporary.as_file().sync_all()?;
     std::fs::set_permissions(temporary.path(), permissions)?;
+    temporary.write_all(content.as_bytes())?;
+    temporary.as_file().sync_all()?;
     temporary
         .persist(path)
         .map_err(|error| anyhow::anyhow!(error.error))?;
@@ -208,50 +216,14 @@ fn replace_assignment(path: &Path, key: &str, replacement: &str) -> Result<bool>
 }
 
 pub fn clear_bootstrap_password(path: &Path) -> Result<bool> {
-    replace_assignment(path, "admin_password", "admin_password = \"\"")
+    update_string_setting(path, "admin_password", "", false)
 }
 
 pub fn update_database_url(path: &Path, database_url: &str) -> Result<()> {
     if database_url.chars().any(char::is_control) {
         anyhow::bail!("database URL contains control characters");
     }
-    let escaped = database_url.replace('\\', "\\\\").replace('"', "\\\"");
-    let replacement = format!("database_url = \"{escaped}\"");
-    if replace_assignment(path, "database_url", &replacement)? {
-        return Ok(());
-    }
-    // `database_url` is optional in `config.toml` (defaults to SQLite). If the
-    // file omits it (or already contains the exact line), append it when absent.
-    let content = std::fs::read_to_string(path)
-        .with_context(|| format!("failed to read configuration {}", path.display()))?;
-    let already_present = content.lines().any(|line| {
-        let trimmed = line.trim_start();
-        !trimmed.starts_with('#')
-            && trimmed
-                .strip_prefix("database_url")
-                .is_some_and(|rest| rest.trim_start().starts_with('='))
-    });
-    if already_present {
-        return Ok(());
-    }
-    let mut output = content;
-    if !output.is_empty() && !output.ends_with('\n') {
-        output.push('\n');
-    }
-    output.push_str(&replacement);
-    output.push('\n');
-    let parent = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let permissions = std::fs::metadata(path)?.permissions();
-    let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
-    temporary.write_all(output.as_bytes())?;
-    temporary.as_file().sync_all()?;
-    std::fs::set_permissions(temporary.path(), permissions)?;
-    temporary
-        .persist(path)
-        .map_err(|error| anyhow::anyhow!(error.error))?;
+    update_string_setting(path, "database_url", database_url, true)?;
     Ok(())
 }
 
@@ -372,6 +344,46 @@ mod tests {
             std::fs::read_to_string(&path).unwrap(),
             "admin_username = \"admin\"\nadmin_password = \"\"\n# admin_password = \"comment\"\ndatabase_url = \"sqlite::memory:\"\n"
         );
+        assert!(!clear_bootstrap_password(&path).unwrap());
+    }
+
+    #[test]
+    fn edits_quoted_and_multiline_root_settings() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("config.toml");
+        std::fs::write(
+            &path,
+            concat!(
+                "'database_url' = '''sqlite://old.db''' # keep this\n",
+                "admin_password = '''\nold-password\n'''\n",
+                "[extra]\ndatabase_url = 'unrelated'\n",
+            ),
+        )
+        .unwrap();
+        update_database_url(&path, "sqlite://new.db").unwrap();
+        assert!(clear_bootstrap_password(&path).unwrap());
+        let content = std::fs::read_to_string(&path).unwrap();
+        let parsed: toml::Table = toml::from_str(&content).unwrap();
+        assert_eq!(parsed["database_url"].as_str(), Some("sqlite://new.db"));
+        assert_eq!(parsed["admin_password"].as_str(), Some(""));
+        assert_eq!(parsed["extra"]["database_url"].as_str(), Some("unrelated"));
+        assert!(content.contains("# keep this"));
+        assert!(!content.contains("old-password"));
+    }
+
+    #[test]
+    fn inserts_omitted_database_url_at_the_root() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("config.toml");
+        std::fs::write(
+            &path,
+            "admin_username = 'admin'\n[extra]\ndatabase_url = 'unrelated'\n",
+        )
+        .unwrap();
+        update_database_url(&path, "sqlite://new.db").unwrap();
+        let parsed: toml::Table = toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(parsed["database_url"].as_str(), Some("sqlite://new.db"));
+        assert_eq!(parsed["extra"]["database_url"].as_str(), Some("unrelated"));
         assert!(!clear_bootstrap_password(&path).unwrap());
     }
 

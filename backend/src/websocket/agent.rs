@@ -284,7 +284,6 @@ async fn run(
                         .buffer
                         .receive(&state.db, &identity, &remote_ip, reports, persist)
                         .await?;
-                    drop(ingest_guard);
                     send_rejections(&outbound_tx, &result.rejected);
                     if result.latest.is_some() || result.rejected.is_empty() {
                         state
@@ -337,6 +336,9 @@ async fn run(
                             broadcast_reports(&state, &identity, &result.samples);
                         }
                     }
+                    // Calibration and connection replacement drain this lock before
+                    // changing the snapshot. Publish the entire batch before releasing it.
+                    drop(ingest_guard);
                     Ok::<_, anyhow::Error>(())
                 }
                 .await;

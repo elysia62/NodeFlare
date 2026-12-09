@@ -95,12 +95,13 @@ function CarrierPanel({ label, rows, kind }: {
   );
 }
 
-export const NodeCard = memo(function NodeCard({ server, status, config, liveLatencyResults, liveConnected, onOpen }: {
+export const NodeCard = memo(function NodeCard({ server, status, config, liveLatencyResults, liveConnected, demo = false, onOpen }: {
   server: Server;
   status: NodeStatus;
   config: Config;
   liveLatencyResults?: LiveLatencyResult[];
   liveConnected: boolean;
+  demo?: boolean;
   onOpen: (server: Server) => void;
 }) {
   const online = status === "online";
@@ -113,7 +114,7 @@ export const NodeCard = memo(function NodeCard({ server, status, config, liveLat
   const statusLabel = status === "pending" ? ui(locale, "待刷新", "Awaiting update")
     : online ? ui(locale, "在线", "Online") : ui(locale, "离线", "Offline");
   const showCarriers = themeToggle(config, "showCarrierLatency", false);
-  const quality = useNodeLatency(server, config.show_latency, locale, showCarriers ? carrierSelection(config) : null, liveLatencyResults, liveConnected);
+  const quality = useNodeLatency(server, config.show_latency && !demo, locale, showCarriers ? carrierSelection(config) : null, liveLatencyResults, liveConnected);
   const price = formatPrice(server, locale);
   const remainingValue = remainingAssetValue(server.price, server.billing_cycle, server.expires_at);
   const showExpiryPanel = config.show_expiry || config.show_price;

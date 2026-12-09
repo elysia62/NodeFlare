@@ -153,8 +153,10 @@ export function AdminPanel({
         api.themes(),
       ]);
       setServers(serverResult.servers);
-      const serverIds = new Set(serverResult.servers.filter((server) => server.remote_control !== false).map((server) => server.id));
-      setRemoteSelectedIds((current) => current.filter((id) => serverIds.has(id)));
+      const serverIds = new Set(serverResult.servers.map((server) => server.id));
+      setSelectedIds((current) => current.filter((id) => serverIds.has(id)));
+      const remoteServerIds = new Set(serverResult.servers.filter((server) => server.remote_control !== false).map((server) => server.id));
+      setRemoteSelectedIds((current) => current.filter((id) => remoteServerIds.has(id)));
       setThemes(themesResult.themes);
       setSettings(settingsResult);
       setAuthenticated(true);
@@ -327,7 +329,12 @@ export function AdminPanel({
     if (busy || !window.confirm(ui(locale, `确认删除“${server.name}”及其全部历史数据？`, `Delete "${server.name}" and all its history?`))) return;
     setBusy(true);
     setError("");
-    try { await api.deleteServer(server.id); await load(); onChanged(); }
+    try {
+      await api.deleteServer(server.id);
+      setSelectedIds((current) => current.filter((id) => id !== server.id));
+      await load();
+      onChanged();
+    }
     catch (reason) { setError(reason instanceof Error ? reason.message : ui(locale, "删除失败", "Delete failed")); }
     finally { setBusy(false); }
   }

@@ -1087,7 +1087,7 @@ fn filters_and_deduplicates_remote_latency_tasks_without_a_count_limit() {
         port: Some(443),
         interval_seconds: 1,
     });
-    for index in 2..=300 {
+    for index in 2..=super::telemetry::AGENT_REPORT_MAX_LATENCY_RESULTS + 1 {
         tasks.push(LatencyTask {
             id: format!("task-{index}"),
             name: format!("Task {index}"),
@@ -1098,9 +1098,43 @@ fn filters_and_deduplicates_remote_latency_tasks_without_a_count_limit() {
         });
     }
     let sanitized = sanitize_latency_tasks(&tasks);
-    assert_eq!(sanitized.len(), 300);
+    assert_eq!(
+        sanitized.len(),
+        super::telemetry::AGENT_REPORT_MAX_LATENCY_RESULTS + 1
+    );
     assert_eq!(sanitized[0].id, "task-1");
     assert!(!sanitized.iter().any(|task| task.id == "bad"));
+}
+
+#[test]
+fn queues_overflow_latency_results_for_the_next_sample() {
+    let limit = super::telemetry::AGENT_REPORT_MAX_LATENCY_RESULTS;
+    let mut pending: Vec<_> = (0..=limit)
+        .map(|index| LatencyResult {
+            task_id: format!("{index:080}"),
+            timestamp: 1000,
+            latency_ms: 12.5,
+            packet_loss: 0.0,
+        })
+        .collect();
+    let mut sent = std::collections::HashSet::new();
+    for timestamp in 1000..1004 {
+        let mut report = Report {
+            timestamp,
+            ..Report::default()
+        };
+        super::add_pending_latency_results(&mut report, &mut pending, 0);
+        assert!(report.latency_results.len() <= limit);
+        assert!(
+            super::telemetry::serialized_json_len(&report).unwrap()
+                <= super::telemetry::AGENT_REPORT_MAX_BYTES
+        );
+        for result in report.latency_results {
+            assert!(sent.insert(result.task_id));
+        }
+    }
+    assert!(pending.is_empty());
+    assert_eq!(sent.len(), limit + 1);
 }
 
 #[test]

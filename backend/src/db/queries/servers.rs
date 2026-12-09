@@ -297,7 +297,7 @@ pub async fn update_server(db: &Database, id: &str, input: &ServerInput) -> Resu
         transaction.rollback().await?;
         return Ok(false);
     };
-    let mut traffic = super::ingest::load_traffic_state(db, &mut transaction, id).await?;
+    let mut traffic = super::ingest::load_traffic_state(db, &mut *transaction, id).await?;
     let timezone = input.reset_timezone.trim().parse::<chrono_tz::Tz>()?;
     let cycle_key = super::ingest::traffic_cycle_key(timestamp, input.reset_day, timezone);
     let reset = traffic.timestamp != 0

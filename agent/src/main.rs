@@ -575,9 +575,53 @@ fn sanitize_latency_tasks(tasks: &[LatencyTask]) -> Vec<LatencyTask> {
                 && parse_probe_target(&task.target, None).is_some()
                 && seen.insert(task.id.clone())
         })
-        .take(telemetry::AGENT_REPORT_MAX_LATENCY_RESULTS)
         .cloned()
         .collect()
+}
+
+fn add_pending_latency_results(
+    report: &mut Report,
+    pending: &mut Vec<LatencyResult>,
+    offset_ms: i64,
+) {
+    if pending.is_empty() {
+        return;
+    }
+    let mut bytes = telemetry::serialized_json_len(report).unwrap_or(usize::MAX);
+    let mut latest = HashMap::new();
+    for result in std::mem::take(pending) {
+        if result.packet_loss >= 0.0 {
+            latest.insert(result.task_id.clone(), result);
+        }
+    }
+    let mut ordered: Vec<_> = latest.into_values().collect();
+    ordered.sort_unstable_by(|a, b| (a.timestamp, &a.task_id).cmp(&(b.timestamp, &b.task_id)));
+    for mut result in ordered {
+        let raw_timestamp = result.timestamp;
+        let timestamp = corrected_timestamp(raw_timestamp, offset_ms);
+        if timestamp
+            < report
+                .timestamp
+                .saturating_sub(telemetry::AGENT_REPORT_MAX_AGE_SECONDS)
+            || timestamp > report.timestamp.saturating_add(300)
+        {
+            continue;
+        }
+        result.timestamp = timestamp;
+        let size = telemetry::serialized_json_len(&result).unwrap_or(usize::MAX);
+        let total = bytes
+            .saturating_add(size)
+            .saturating_add(usize::from(!report.latency_results.is_empty()));
+        if report.latency_results.len() == telemetry::AGENT_REPORT_MAX_LATENCY_RESULTS
+            || total > telemetry::AGENT_REPORT_MAX_BYTES
+        {
+            result.timestamp = raw_timestamp;
+            pending.push(result);
+        } else {
+            report.latency_results.push(result);
+            bytes = total;
+        }
+    }
 }
 
 fn valid_endpoint(value: &str) -> bool {
@@ -962,14 +1006,6 @@ fn run(options: &CliOptions, once: bool, print_only: bool) -> Result<()> {
 
         if Instant::now() >= next_collect && (!once || once_target_timestamp.is_none()) {
             let offset_ms = shared_clock_offset(&clock);
-            let mut latest_results = HashMap::new();
-            for mut result in std::mem::take(&mut pending_results) {
-                if result.packet_loss < 0.0 {
-                    continue;
-                }
-                result.timestamp = corrected_timestamp(result.timestamp, offset_ms);
-                latest_results.insert(result.task_id.clone(), result);
-            }
             // CPU and network counters are read at the beginning of collect.
             // A slow GPU/disk refresh must not shift their timestamp to a later second.
             let timestamp = monotonic_report_timestamp(
@@ -978,8 +1014,8 @@ fn run(options: &CliOptions, once: bool, print_only: bool) -> Result<()> {
                 live.as_ref().map_or(0, LiveSender::persisted_through),
             );
             let collection_started = Instant::now();
-            let report =
-                collector.collect(&config, latest_results.into_values().collect(), timestamp);
+            let mut report = collector.collect(&config, timestamp);
+            add_pending_latency_results(&mut report, &mut pending_results, offset_ms);
             stats.collection_finished(collection_started.elapsed());
             last_emitted_timestamp = report.timestamp;
             if !telemetry::valid_report(&report, report.timestamp) {
