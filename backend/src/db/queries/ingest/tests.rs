@@ -1,4 +1,5 @@
 use super::*;
+use crate::websocket::ingest::AgentIngest;
 
 async fn rollover_fixture() -> (Database, AgentIdentity, i64) {
     let db = crate::db::connect("sqlite::memory:").await.unwrap();
@@ -10,7 +11,7 @@ async fn rollover_fixture() -> (Database, AgentIdentity, i64) {
         hidden: false,
         report_interval: 60,
         reset_day: 1,
-        reset_timezone: chrono_tz::UTC,
+        reset_timezone: jiff::tz::TimeZone::UTC,
         rx_correction: 10000,
         tx_correction: -50,
     };
@@ -66,21 +67,14 @@ async fn invalid_samples_do_not_block_valid_neighbors_or_advance_ack() {
         .unwrap()
         .into_reports(&mut None)
         .unwrap();
-    let mut buffer = crate::websocket::ingest::AgentBuffer::new(&db, "node")
-        .await
-        .unwrap();
-    let result = buffer
-        .receive(&db, &identity, "", reports, true)
-        .await
-        .unwrap();
+    let mut buffer = AgentIngest::new(&db, &identity, "").await.unwrap();
+    let result = buffer.receive(&db, reports, true, now()).await.unwrap();
     assert_eq!(result.rejected, vec![at + 2]);
     assert_eq!(result.samples.len(), 1);
     assert_eq!(result.acknowledgement.unwrap().persisted_through, at + 1);
-    let mut reconnected = crate::websocket::ingest::AgentBuffer::new(&db, "node")
-        .await
-        .unwrap();
+    let mut reconnected = AgentIngest::new(&db, &identity, "").await.unwrap();
     let retry = reconnected
-        .receive(&db, &identity, "", vec![good, bad.clone()], true)
+        .receive(&db, vec![good, bad.clone()], true, now())
         .await
         .unwrap();
     assert_eq!(retry.rejected, vec![at + 2]);
@@ -89,7 +83,7 @@ async fn invalid_samples_do_not_block_valid_neighbors_or_advance_ack() {
     // A corrected sample with the same timestamp must still be accepted.
     bad.cpu = 20.0;
     let corrected = reconnected
-        .receive(&db, &identity, "", vec![bad], true)
+        .receive(&db, vec![bad], true, now())
         .await
         .unwrap();
     assert!(corrected.rejected.is_empty());
@@ -102,11 +96,9 @@ async fn a_valid_duplicate_timestamp_is_not_reported_as_rejected() {
     let good = traffic_report(at + 1, 120);
     let mut bad = good.clone();
     bad.cpu = 101.0;
-    let mut buffer = crate::websocket::ingest::AgentBuffer::new(&db, "node")
-        .await
-        .unwrap();
+    let mut buffer = AgentIngest::new(&db, &identity, "").await.unwrap();
     let result = buffer
-        .receive(&db, &identity, "", vec![bad, good], false)
+        .receive(&db, vec![bad, good], false, now())
         .await
         .unwrap();
     assert!(result.rejected.is_empty());
@@ -127,37 +119,27 @@ async fn enrollment_counts_only_observed_deltas_across_flush_replay_and_reconnec
         .unwrap();
     identity.rx_correction = 0;
     identity.tx_correction = 0;
-    let mut buffer = crate::websocket::ingest::AgentBuffer::new(&db, "node")
-        .await
-        .unwrap();
+    let mut buffer = AgentIngest::new(&db, &identity, "").await.unwrap();
     let reports = vec![
         traffic_report(at, 1_000_000),
         traffic_report(at + 1, 1_000_050),
     ];
     let result = buffer
-        .receive(&db, &identity, "", reports.clone(), true)
+        .receive(&db, reports.clone(), true, now())
         .await
         .unwrap();
     assert_eq!(result.samples[0].net_rx_total, 0);
     assert_eq!(result.samples[1].net_rx_total, 50);
     assert_eq!(result.acknowledgement.unwrap().reports[1].net_rx_total, 50);
 
-    let mut reconnected = crate::websocket::ingest::AgentBuffer::new(&db, "node")
-        .await
-        .unwrap();
+    let mut reconnected = AgentIngest::new(&db, &identity, "").await.unwrap();
     let retry = reconnected
-        .receive(&db, &identity, "", reports, true)
+        .receive(&db, reports, true, now())
         .await
         .unwrap();
     assert!(retry.samples.is_empty());
     let result = reconnected
-        .receive(
-            &db,
-            &identity,
-            "",
-            vec![traffic_report(at + 2, 1_000_080)],
-            true,
-        )
+        .receive(&db, vec![traffic_report(at + 2, 1_000_080)], true, now())
         .await
         .unwrap();
     assert_eq!(result.samples[0].net_rx_total, 80);
@@ -217,17 +199,14 @@ async fn rollover_persists_uncorrected_samples_and_replays_without_double_counti
 #[tokio::test]
 async fn live_rollover_survives_multiple_batches_flush_and_reconnect() {
     let (db, identity, at) = rollover_fixture().await;
-    let mut buffer = crate::websocket::ingest::AgentBuffer::new(&db, "node")
-        .await
-        .unwrap();
+    let mut buffer = AgentIngest::new(&db, &identity, "").await.unwrap();
     for index in 1..=4 {
         let result = buffer
             .receive(
                 &db,
-                &identity,
-                "",
                 vec![traffic_report(at + index, 900 + index * 100)],
                 index == 3,
+                now(),
             )
             .await
             .unwrap();
@@ -237,17 +216,9 @@ async fn live_rollover_survives_multiple_batches_flush_and_reconnect() {
     let mut fresh_identity = identity.clone();
     fresh_identity.rx_correction = 0;
     fresh_identity.tx_correction = 0;
-    let mut reconnected = crate::websocket::ingest::AgentBuffer::new(&db, "node")
-        .await
-        .unwrap();
+    let mut reconnected = AgentIngest::new(&db, &fresh_identity, "").await.unwrap();
     let result = reconnected
-        .receive(
-            &db,
-            &fresh_identity,
-            "",
-            vec![traffic_report(at + 4, 1300)],
-            true,
-        )
+        .receive(&db, vec![traffic_report(at + 4, 1300)], true, now())
         .await
         .unwrap();
     assert_eq!(result.samples[0].net_rx_total, 300);
@@ -316,7 +287,7 @@ async fn assert_metadata_updates_preserve_persistence(db: &Database) {
         hidden: false,
         report_interval: 60,
         reset_day: 1,
-        reset_timezone: chrono_tz::UTC,
+        reset_timezone: jiff::tz::TimeZone::UTC,
         rx_correction: 0,
         tx_correction: 0,
     };
@@ -389,7 +360,6 @@ async fn assert_metadata_updates_preserve_persistence(db: &Database) {
         )
         .await
         .unwrap();
-        assert!(result.persisted);
         assert_eq!(result.persisted_through, timestamp);
         assert_eq!(result.reports.len(), 1);
         assert_eq!(result.next_persist_after_ms, 60_000);
@@ -455,7 +425,6 @@ async fn assert_metadata_updates_preserve_persistence(db: &Database) {
         let result = save_agent_batch(db, &identity, batch_id, &[retry], "203.0.113.2")
             .await
             .unwrap();
-        assert!(result.persisted);
         assert!(result.reports.is_empty());
         assert_eq!(result.persisted_through, base + 8);
     }
@@ -552,26 +521,5 @@ async fn cancelled_commit_guard_rewinds_history_compaction() {
 #[tokio::test]
 #[ignore = "requires NODEFLARE_TEST_POSTGRES_URL with CREATE DATABASE permission"]
 async fn postgres_conditional_metadata_updates_preserve_agent_persistence() {
-    let url = std::env::var("NODEFLARE_TEST_POSTGRES_URL").unwrap();
-    let control = crate::db::connect(&url).await.unwrap();
-    let name = format!("nodeflare_ingest_{}", uuid::Uuid::new_v4().simple());
-    sqlx::query(AssertSqlSafe(format!("CREATE DATABASE {name}")))
-        .execute(control.pool())
-        .await
-        .unwrap();
-    let mut url = reqwest::Url::parse(&url).unwrap();
-    url.set_path(&name);
-    let db = crate::db::connect(url.as_str()).await.unwrap();
-    let test_db = db.clone();
-    let result = tokio::spawn(async move {
-        assert_metadata_updates_preserve_persistence(&test_db).await;
-    })
-    .await;
-    db.pool().close().await;
-    sqlx::query(AssertSqlSafe(format!("DROP DATABASE {name}")))
-        .execute(control.pool())
-        .await
-        .unwrap();
-    control.pool().close().await;
-    result.unwrap();
+    crate::db::with_postgres(assert_metadata_updates_preserve_persistence).await;
 }

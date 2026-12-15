@@ -4,20 +4,17 @@ import {
   CircleCheck,
   LogOut,
   Moon,
-  Save,
   Sun,
 } from "lucide-react";
-import { ChangeEvent, DragEvent, FormEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { DragEvent, FormEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ADMIN_UNAUTHORIZED_EVENT, api, ApiError } from "../api";
 import { ui } from "../locale";
 import { adminTabFromPath, adminTabPaths, canonicalAdminPath, type AdminTab } from "../adminRoutes";
-import { formatByteSize, parseByteSize } from "../format";
 import { derivePassword } from "../password";
 import { useDatabaseActions } from "./admin/useDatabaseActions";
 import { hasActiveRemoteTasks, isRemoteTaskActive, REMOTE_TASK_POLL_INTERVAL_MS, REMOTE_TASK_POLL_TIMEOUT_MS } from "../refresh";
-import { ASSET_CURRENCIES, type AdminServer, type Config, type LoginSession, type RemoteTask, type ServerInput, type Settings, type Theme, type ThemeSettingsSchema, type ThemeSettingValue, type TotpSetup, type TotpStatus } from "../types";
+import { type AdminServer, type Config, type LoginSession, type RemoteTask, type ServerInput, type Settings, type Theme, type ThemeSettingsSchema, type ThemeSettingValue, type TotpSetup, type TotpStatus } from "../types";
 import { LoginForm } from "./LoginForm";
-import { useDialog } from "./useDialog";
 import { SiteLogo } from "./SiteLogo";
 import { LatencyManager } from "./LatencyManager";
 import { NotificationSettings } from "./NotificationSettings";
@@ -26,21 +23,15 @@ import { AboutTab } from "./admin/AboutTab";
 import { RemoteTab } from "./admin/RemoteTab";
 import { ServersTab } from "./admin/ServersTab";
 import { InstallDialog } from "./admin/InstallDialog";
-import { Select } from "./admin/Select";
+import { ServerEditor } from "./admin/ServerEditor";
 import { SettingsTabs } from "./admin/SettingsTabs";
 import { ThemesTab } from "./admin/ThemesTab";
-import { Toggle } from "./admin/controls";
 import {
   adminNavigation,
   adminPages,
-  billingCycles,
   copyText,
   describeLoginDevice,
-  emptyServer,
-  formatDate,
   settingPatch,
-  toInput,
-  trafficTimezones,
   type AgentInstallInfo,
 } from "./admin/shared";
 
@@ -72,16 +63,7 @@ export function AdminPanel({
   const [themes, setThemes] = useState<Theme[]>([]);
   const [themeSettingsSchema, setThemeSettingsSchema] = useState<ThemeSettingsSchema | null>(null);
   const [editing, setEditing] = useState<AdminServer | "new" | null>(null);
-  const [form, setForm] = useState<ServerInput>(emptyServer);
   const [install, setInstall] = useState<AgentInstallInfo | null>(null);
-  const [priceText, setPriceText] = useState("0");
-  const [trafficLimitText, setTrafficLimitText] = useState("0");
-  const [rxCurrentText, setRxCurrentText] = useState("0");
-  const [txCurrentText, setTxCurrentText] = useState("0");
-  const [rxCurrentBytes, setRxCurrentBytes] = useState(0);
-  const [txCurrentBytes, setTxCurrentBytes] = useState(0);
-  const [rxCurrentEdited, setRxCurrentEdited] = useState(false);
-  const [txCurrentEdited, setTxCurrentEdited] = useState(false);
   const [remoteSelectedIds, setRemoteSelectedIds] = useState<string[]>([]);
   const [remoteQuery, setRemoteQuery] = useState("");
   const [remoteCommand, setRemoteCommand] = useState("");
@@ -254,54 +236,16 @@ export function AdminPanel({
 
   function openEditor(server?: AdminServer) {
     setEditing(server ?? "new");
-    setForm(server ? toInput(server) : { ...emptyServer });
-    setPriceText(server ? String(server.price) : "0");
-    setTrafficLimitText(formatByteSize(server?.traffic_limit ?? 0));
-    const rxCurrent = server?.net_rx_total ?? 0;
-    const txCurrent = server?.net_tx_total ?? 0;
-    setRxCurrentText(formatByteSize(rxCurrent));
-    setTxCurrentText(formatByteSize(txCurrent));
-    setRxCurrentBytes(rxCurrent);
-    setTxCurrentBytes(txCurrent);
-    setRxCurrentEdited(false);
-    setTxCurrentEdited(false);
     setError("");
   }
 
-  function updatePriceText(raw: string) {
-    if (!/^\d*\.?\d*$/.test(raw)) return;
-    setPriceText(raw);
-    const parsed = Number(raw);
-    if (Number.isFinite(parsed)) updateForm("price", parsed);
-  }
-
-  function sizeInputProps(text: string, setText: (value: string) => void, commit: (bytes: number) => void, current: number) {
-    return {
-      value: text,
-      inputMode: "decimal" as const,
-      onChange: (event: ChangeEvent<HTMLInputElement>) => {
-        const raw = event.target.value;
-        setText(raw);
-        const parsed = parseByteSize(raw);
-        if (parsed !== null) commit(parsed);
-      },
-      onBlur: () => setText(formatByteSize(current)),
-    };
-  }
-
-  async function saveServer(event: FormEvent) {
-    event.preventDefault();
+  async function saveServer(payload: ServerInput) {
     setBusy(true);
     setError("");
-    const payload: ServerInput = {
-      ...form,
-      net_rx_total: rxCurrentEdited ? rxCurrentBytes : undefined,
-      net_tx_total: txCurrentEdited ? txCurrentBytes : undefined,
-    };
     try {
       if (editing === "new") {
         const result = await api.createServer(payload);
-        setInstall({ agent_token: result.agent_token, agent_mirror: form.agent_mirror, agent_remote_control: form.agent_remote_control });
+        setInstall({ agent_token: result.agent_token, agent_mirror: payload.agent_mirror, agent_remote_control: payload.agent_remote_control });
       } else if (editing) {
         await api.updateServer(editing.id, payload);
       }
@@ -637,11 +581,8 @@ export function AdminPanel({
     }
   }
 
-  const serverDialog = useDialog<HTMLFormElement>(editing !== null, () => setEditing(null));
-
   const toggleSelected = (id: string) => setSelectedIds((current) => current.includes(id) ? current.filter((value) => value !== id) : [...current, id]);
   const allSelected = servers.length > 0 && selectedIds.length === servers.length;
-  const updateForm = <K extends keyof ServerInput>(key: K, value: ServerInput[K]) => setForm((current) => ({ ...current, [key]: value }));
   const updateSettings = <K extends keyof Settings>(key: K, value: Settings[K]) => setSettings((current) => current ? settingPatch(current, key, value) : current);
   const updateThemeOption = (key: string, value: ThemeSettingValue) => setSettings((current) => current ? {
     ...current,
@@ -880,6 +821,8 @@ export function AdminPanel({
                   onAdd={() => openEditor()}
                   onToggleSelected={toggleSelected}
                   onToggleAll={() => setSelectedIds(allSelected ? [] : servers.map((server) => server.id))}
+                  onReload={() => void load()}
+                  onBatchSaved={() => { setSelectedIds([]); setNotice(ui(locale, "已更新所选节点", "Selected servers updated")); void load(); }}
                   onRemoveSelected={() => void removeSelected()}
                   onMove={(index, offset) => void move(index, offset)}
                   onInstallCommand={(server) => void showInstallCommand(server)}
@@ -975,27 +918,16 @@ export function AdminPanel({
           </div>
       </section>}
 
-      {editing ? <div className="submodal-backdrop" role="presentation" onMouseDown={serverDialog.onBackdropMouseDown}><form ref={serverDialog.dialogRef} className="editor-modal glass-panel" role="dialog" aria-modal="true" aria-labelledby="server-editor-title" tabIndex={-1} onSubmit={saveServer}>
-        <header><div><span className="eyebrow">{ui(locale, "节点配置", "Server configuration")}</span><h3 id="server-editor-title">{editing === "new" ? ui(locale, "添加节点", "Add server") : ui(locale, `编辑 · ${editing.name}`, `Edit · ${editing.name}`)}</h3></div></header>
-        <div className="form-grid"><label><span>{ui(locale, "名称", "Name")}</span><input autoFocus required value={form.name} onChange={(event) => updateForm("name", event.target.value)} /></label><label><span>{ui(locale, "地区代码", "Region code")}</span><input maxLength={16} placeholder="CN / JP / DE" value={form.region} onChange={(event) => updateForm("region", event.target.value.toUpperCase())} /></label><label><span>{ui(locale, "分组", "Group")}</span><input value={form.group_name} onChange={(event) => updateForm("group_name", event.target.value)} /></label><label><span>{ui(locale, "标签", "Tags")}</span><input placeholder={ui(locale, "主力, 线路:BGP", "primary, line:BGP")} value={form.tags} onChange={(event) => updateForm("tags", event.target.value)} /></label></div>
-        <div className="form-grid">
-          <label><span>{ui(locale, "流量限额（0 不限）", "Traffic limit (0 = unlimited)")}</span><input placeholder={ui(locale, "如 100 G，不带单位按 GB；0 不限", "e.g. 100 G; bare numbers mean GB; 0 = unlimited")} {...sizeInputProps(trafficLimitText, setTrafficLimitText, (bytes) => updateForm("traffic_limit", bytes), form.traffic_limit)} /></label>
-          <label><span>{ui(locale, "流量口径", "Traffic accounting")}</span><select value={form.traffic_limit_type} onChange={(event) => updateForm("traffic_limit_type", event.target.value as ServerInput["traffic_limit_type"])}><option value="sum">{ui(locale, "上下行合计", "Up + down")}</option><option value="max">{ui(locale, "取较大值", "Larger of the two")}</option><option value="min">{ui(locale, "取较小值", "Smaller of the two")}</option><option value="up">{ui(locale, "仅上行", "Upload only")}</option><option value="down">{ui(locale, "仅下行", "Download only")}</option></select></label>
-          <label><span>{ui(locale, "流量重置日", "Traffic reset day")}</span><input min="1" max="31" type="number" value={form.reset_day} onChange={(event) => updateForm("reset_day", Number(event.target.value))} /></label>
-          <Select label={ui(locale, "流量重置时区", "Traffic reset timezone")} value={form.reset_timezone} options={trafficTimezones(locale, form.reset_timezone)} onChange={(value) => updateForm("reset_timezone", value)} />
-        </div>
-        <div className="form-grid three"><label><span>{ui(locale, "价格（0 免费）", "Price (0 = free)")}</span><input type="number" min="0" max="1000000000" step="any" inputMode="decimal" value={priceText} onChange={(event) => updatePriceText(event.target.value)} onBlur={() => setPriceText(String(form.price))} /></label><label><span>{ui(locale, "币种", "Currency")}</span><select value={form.currency} onChange={(event) => updateForm("currency", event.target.value)}>{ASSET_CURRENCIES.map((code) => <option key={code}>{code}</option>)}</select></label><label><span>{ui(locale, "计费周期", "Billing cycle")}</span><select value={String(form.billing_cycle)} onChange={(event) => updateForm("billing_cycle", Number(event.target.value))}>{billingCycles(locale).map((cycle) => <option key={cycle.days} value={cycle.days}>{cycle.label}</option>)}{billingCycles(locale).every((cycle) => cycle.days !== form.billing_cycle) ? <option value={form.billing_cycle}>{ui(locale, `${form.billing_cycle} 天`, `${form.billing_cycle} days`)}</option> : null}</select></label></div>
-        <div className="form-grid three"><label><span>{ui(locale, "到期日期", "Expiry date")}</span><input type="date" value={formatDate(form.expires_at)} onChange={(event) => updateForm("expires_at", event.target.value ? Math.floor(new Date(`${event.target.value}T00:00:00Z`).getTime() / 1000) : null)} /></label><label><span>{ui(locale, "历史写入间隔（秒）", "History write interval (s)")}</span><input min="15" max="3600" type="number" value={form.report_interval} onChange={(event) => updateForm("report_interval", Number(event.target.value))} /></label><label><span>{ui(locale, "实时上传间隔（秒，每秒采样）", "Live upload interval (s, sampled every second)")}</span><input min="3" max="60" type="number" value={form.collect_interval} onChange={(event) => updateForm("collect_interval", Number(event.target.value))} /></label></div>
-        <div className="form-grid"><label><span>{ui(locale, "统计网卡（支持 * 通配和 ! 排除，留空自动）", "Network interface (* wildcard and ! exclusion; empty = auto)")}</span><input value={form.network_interface} onChange={(event) => updateForm("network_interface", event.target.value)} placeholder="eth*,!eth1" /></label><label><span>{ui(locale, "Agent 下载加速（可选）", "Agent download mirror (optional)")}</span><input value={form.agent_mirror} onChange={(event) => updateForm("agent_mirror", event.target.value.trim())} placeholder="https://gh-proxy.com" /></label><label><span>{ui(locale, "上行流量当前值", "Current upload traffic")}</span><input placeholder={ui(locale, "如 500 G", "e.g. 500 G")} {...sizeInputProps(txCurrentText, setTxCurrentText, (bytes) => { setTxCurrentBytes(bytes); setTxCurrentEdited(true); }, txCurrentBytes)} /></label><label><span>{ui(locale, "下行流量当前值", "Current download traffic")}</span><input placeholder={ui(locale, "如 500 G", "e.g. 500 G")} {...sizeInputProps(rxCurrentText, setRxCurrentText, (bytes) => { setRxCurrentBytes(bytes); setRxCurrentEdited(true); }, rxCurrentBytes)} /></label></div>
-        <div className="settings-toggles editor-toggles">
-          <Toggle label={form.billing_cycle <= 0 ? ui(locale, "自动续费（一次性不适用）", "Auto-renew (N/A for one-time)") : ui(locale, "自动续费", "Auto-renew")} checked={form.auto_renewal} onChange={(value) => updateForm("auto_renewal", value)} />
-          <Toggle label={ui(locale, "Agent 自动更新", "Agent auto-update")} checked={form.auto_update} onChange={(value) => updateForm("auto_update", value)} />
-          <Toggle label={ui(locale, "隐藏节点", "Hide server")} checked={form.hidden} onChange={(value) => updateForm("hidden", value)} />
-          <Toggle label={ui(locale, "关闭离线告警", "Disable offline alerts")} checked={form.offline_notify_disabled} onChange={(value) => updateForm("offline_notify_disabled", value)} />
-          <Toggle label={ui(locale, "允许远程执行", "Allow remote execution")} checked={form.agent_remote_control} onChange={(value) => updateForm("agent_remote_control", value)} />
-        </div>
-        <div className="form-actions"><button type="button" className="secondary-btn" onClick={() => setEditing(null)}>{ui(locale, "取消", "Cancel")}</button><button className="primary-btn" disabled={busy}><Save size={15} />{ui(locale, "保存节点", "Save server")}</button></div>
-      </form></div> : null}
+      {editing && (
+        <ServerEditor
+          key={editing === "new" ? "new" : editing.id}
+          editing={editing}
+          locale={locale}
+          busy={busy}
+          onClose={() => setEditing(null)}
+          onSave={saveServer}
+        />
+      )}
 
       {install ? <InstallDialog locale={locale} install={install} onClose={() => setInstall(null)} onNotice={setNotice} onError={setError} /> : null}
       {verificationDialog.dialog}

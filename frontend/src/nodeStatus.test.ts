@@ -4,6 +4,25 @@ import { createNodeObservation } from "./nodeStatus";
 const node = (timestamp: number | null, id = "node-1") => ({ id, timestamp });
 
 describe("dashboard status observation", () => {
+  test("a tab resume bridges only the initial refresh, without renewing old observations", () => {
+    const observation = createNodeObservation();
+    observation.acceptSnapshot(observation.beginSnapshot(100_000));
+    observation.setHidden(true, 102_000);
+    observation.setHidden(false, 200_000);
+    expect(observation.keepPrevious(201_000)).toBe(true);
+    expect(observation.status(node(100), 30, 201_000)).toBe("pending");
+    expect(observation.keepPrevious(202_000)).toBe(false);
+    observation.setHidden(true);
+    observation.setHidden(false, 300_000);
+    observation.failSnapshot();
+    expect(observation.keepPrevious(300_001)).toBe(false);
+    observation.setHidden(true);
+    observation.setHidden(false, 400_000);
+    observation.acceptSnapshot(observation.beginSnapshot(400_001));
+    expect(observation.keepPrevious(400_002)).toBe(false);
+    expect(observation.status(node(100), 30, 400_002)).toBe("offline");
+  });
+
   test("route handoff preserves only recent receipts for the nodes actually observed", () => {
     const observation = createNodeObservation();
     observation.setConnected(true, 100_000);
@@ -58,29 +77,28 @@ describe("dashboard status observation", () => {
   });
 
   test("hiding the tab keeps the last confirmed state instead of flashing pending", () => {
-    // 方案 B：标签页隐藏 ≠ 节点掉线。AppProvider 在 visibilitychange 时只断开
-    // WS（setConnected(false)），network availability 保持 true。因此卡片在
-    // 隐藏期间不应被标记为 pending——那是导致 Brave 切回时闪「待刷新」的根因。
     const observation = createNodeObservation();
     observation.acceptSnapshot(observation.beginSnapshot(100_000));
     observation.setConnected(true, 100_500);
     observation.observe(["node-1"], 100_500);
     expect(observation.status(node(100), 180, 101_000)).toBe("online");
 
-    // 隐藏：只断 WS，available 保持 true（与 AppProvider 的新行为一致）。
+    observation.setHidden(true, 102_000);
     observation.setConnected(false);
     // 隐藏期间任意时刻、任意时长，只要快照仍新鲜，状态就保持切走前的 online。
     expect(observation.status(node(100), 180, 105_000)).toBe("online");
     expect(observation.status(node(100), 180, 125_000)).toBe("online");
-    // 隐藏期间 WS 一直断开，超过快照宽限期（30s）后仍不谎报，转为 pending。
+    // The signal can expire in the background without changing the last rendered frame.
+    expect(observation.keepPrevious(131_000)).toBe(true);
     expect(observation.status(node(100), 180, 131_000)).toBe("pending");
 
     // 切回：WS 重连但尚无上报，快照若仍新鲜则立即恢复，不闪 pending。
     const o2 = createNodeObservation();
     o2.acceptSnapshot(o2.beginSnapshot(200_000));
     o2.setConnected(true, 200_500);
-    o2.observe(["node-1"]);
-    o2.setConnected(false);            // 隐藏
+    o2.observe(["node-1"], 200_500);
+    o2.setHidden(true, 201_000);
+    o2.setHidden(false, 205_000);
     o2.setConnected(true, 205_000);    // 5s 后切回，WS 重连，尚无新快照/上报
     expect(o2.status(node(200), 180, 205_100)).toBe("online");
   });

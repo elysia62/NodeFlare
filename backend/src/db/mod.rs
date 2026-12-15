@@ -309,6 +309,10 @@ pub struct Settings {
     pub turnstile_site_key: String,
     pub turnstile_secret_key: String,
     pub notification_enabled: bool,
+    pub login_notifications: bool,
+    pub expiry_digest: bool,
+    pub renewal_notifications: bool,
+    pub maintenance_window: crate::models::MaintenanceWindow,
     pub notification_timezone: String,
     pub offline_alert_minutes: i64,
     pub expiry_alert_days: i64,
@@ -367,6 +371,10 @@ impl Settings {
             admin_password_configured: !self.admin_password_hash.is_empty(),
             turnstile_secret_key: mask_secret(&self.turnstile_secret_key),
             notification_enabled: self.notification_enabled,
+            login_notifications: self.login_notifications,
+            expiry_digest: self.expiry_digest,
+            renewal_notifications: self.renewal_notifications,
+            maintenance_window: self.maintenance_window.clone(),
             notification_timezone: self.notification_timezone.clone(),
             offline_alert_minutes: self.offline_alert_minutes,
             expiry_alert_days: self.expiry_alert_days,
@@ -627,6 +635,13 @@ pub async fn load_settings(pool: &Database) -> Result<Settings> {
         turnstile_site_key: string(&values, "turnstile_site_key", ""),
         turnstile_secret_key: string(&values, "turnstile_secret_key", ""),
         notification_enabled: boolean(&values, "notification_enabled", false),
+        login_notifications: boolean(&values, "login_notifications", false),
+        expiry_digest: boolean(&values, "expiry_digest", false),
+        renewal_notifications: boolean(&values, "renewal_notifications", false),
+        maintenance_window: values
+            .get("maintenance_window")
+            .and_then(|s| serde_json::from_str(s).ok())
+            .unwrap_or_default(),
         notification_timezone: timezone(&values, "notification_timezone"),
         offline_alert_minutes: integer(&values, "offline_alert_minutes", 5).clamp(2, 1440),
         expiry_alert_days: integer(&values, "expiry_alert_days", 7).clamp(0, 365),
@@ -708,9 +723,15 @@ pub async fn update_settings(
         updates.push(("turnstile_secret_key", value.trim().to_string()));
     }
     boolean!(notification_enabled, "notification_enabled");
+    boolean!(login_notifications, "login_notifications");
+    boolean!(expiry_digest, "expiry_digest");
+    boolean!(renewal_notifications, "renewal_notifications");
+    if let Some(window) = &input.maintenance_window {
+        updates.push(("maintenance_window", serde_json::to_string(window)?));
+    }
     if let Some(value) = input.notification_timezone.as_deref() {
         let trimmed = value.trim();
-        if trimmed.parse::<chrono_tz::Tz>().is_ok() {
+        if iana_timezone(trimmed).is_ok() {
             updates.push(("notification_timezone", trimmed.to_string()));
         }
     }
@@ -937,7 +958,14 @@ pub async fn cleanup_auth(pool: &Database) -> Result<()> {
 }
 
 pub fn now() -> i64 {
-    chrono::DateTime::<chrono::Utc>::from(std::time::SystemTime::now()).timestamp()
+    jiff::Timestamp::now().as_second()
+}
+
+/// Preserve the exact IANA identifier, including aliases stored in traffic state.
+pub fn iana_timezone(name: &str) -> Result<jiff::tz::TimeZone> {
+    let zone = jiff::tz::TimeZone::get(name)?;
+    anyhow::ensure!(zone.iana_name() == Some(name), "invalid IANA timezone");
+    Ok(zone)
 }
 
 fn string(values: &HashMap<String, String>, key: &str, fallback: &str) -> String {
@@ -951,7 +979,7 @@ fn string(values: &HashMap<String, String>, key: &str, fallback: &str) -> String
 fn timezone(values: &HashMap<String, String>, key: &str) -> String {
     values
         .get(key)
-        .filter(|value| value.parse::<chrono_tz::Tz>().is_ok())
+        .filter(|value| iana_timezone(value).is_ok())
         .cloned()
         .unwrap_or_else(|| DEFAULT_NOTIFICATION_TIMEZONE.to_string())
 }
@@ -979,8 +1007,54 @@ fn mask_secret(value: &str) -> String {
 }
 
 #[cfg(test)]
+pub(crate) async fn with_postgres(test: impl AsyncFnOnce(&Database)) {
+    use futures_util::FutureExt;
+    use sqlx::AssertSqlSafe;
+
+    let url = std::env::var("NODEFLARE_TEST_POSTGRES_URL").expect("PostgreSQL test URL");
+    let control = connect(&url).await.unwrap();
+    assert!(control.is_postgres());
+    let name = format!("nodeflare_test_{}", uuid::Uuid::new_v4().simple());
+    let mut url = reqwest::Url::parse(&url).unwrap();
+    url.set_path(&name);
+
+    sqlx::query(AssertSqlSafe(format!("CREATE DATABASE {name}")))
+        .execute(control.pool())
+        .await
+        .unwrap();
+    let db = connect(url.as_str()).await.unwrap();
+    // Close connections and drop the database before propagating test failures.
+    let result = std::panic::AssertUnwindSafe(test(&db)).catch_unwind().await;
+    db.pool().close().await;
+    sqlx::query(AssertSqlSafe(format!("DROP DATABASE {name}")))
+        .execute(control.pool())
+        .await
+        .unwrap();
+    control.pool().close().await;
+    if let Err(panic) = result {
+        std::panic::resume_unwind(panic);
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stored_iana_names_round_trip_without_normalization() {
+        for name in [
+            "UTC",
+            "Etc/UTC",
+            "US/Pacific",
+            "Asia/Calcutta",
+            "Asia/Kolkata",
+        ] {
+            assert_eq!(iana_timezone(name).unwrap().iana_name(), Some(name));
+        }
+        for invalid in ["", "utc", "Asia/shanghai", "+08:00", "local"] {
+            assert!(iana_timezone(invalid).is_err(), "{invalid}");
+        }
+    }
 
     #[tokio::test]
     async fn blank_or_masked_turnstile_keys_preserve_saved_values() {
@@ -1158,7 +1232,7 @@ mod tests {
                     .iter()
                     .map(|migration| migration.version)
                     .collect::<Vec<_>>(),
-                vec![1, 2, 3]
+                vec![1, 2, 3, 4]
             );
         }
         db.migrate().await.unwrap();
@@ -1256,7 +1330,7 @@ mod tests {
                 .fetch_all(db.pool())
                 .await
                 .unwrap(),
-            vec![1, 2, 3]
+            vec![1, 2, 3, 4]
         );
     }
 

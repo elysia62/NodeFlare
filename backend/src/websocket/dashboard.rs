@@ -99,7 +99,7 @@ async fn run(
     loop {
         tokio::select! {
             update = updates.recv() => match update {
-                Ok(update) if server_id.as_ref().is_none_or(|id| id == &update.server_id) => {
+                Ok(update) if update.server_id.is_empty() || server_id.as_ref().is_none_or(|id| id == &update.server_id) => {
                     if sender.send(Message::Binary(update.payload)).await.is_err() {
                         break;
                     }

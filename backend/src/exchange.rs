@@ -213,17 +213,8 @@ fn parse_frankfurter(value: &Value) -> Option<FetchedRates> {
 }
 
 fn date_from_timestamp(timestamp: i64) -> String {
-    use chrono::Datelike;
-    chrono::DateTime::from_timestamp(timestamp, 0)
-        .filter(|value| (-9999..=9999).contains(&value.year()))
-        .map(|value| {
-            format!(
-                "{:04}-{:02}-{:02}",
-                value.year(),
-                value.month(),
-                value.day()
-            )
-        })
+    jiff::Timestamp::from_second(timestamp)
+        .map(|ts| jiff::tz::TimeZone::UTC.to_datetime(ts).date().to_string())
         .unwrap_or_default()
 }
 

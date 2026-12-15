@@ -4,10 +4,12 @@ import { demoConfig, demoExchangeRates, demoServers } from "./demo";
 import {
   applyBatch,
   createLivePlayback,
+  indexServers,
   mergeServerLive,
   pruneLiveMetrics,
   type LiveMetrics,
   type LiveMetricsMap,
+  type ServerIndex,
 } from "./live";
 import { isOnline } from "./format";
 import { createNodeObservation, type NodeStatuses } from "./nodeStatus";
@@ -77,8 +79,8 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const [servers, setServers] = useState<Server[]>([]);
   const [liveMetrics, setLiveMetrics] = useState<LiveMetricsMap>({});
   const [liveConnected, setLiveConnected] = useState(false);
-  const livePlayback = useRef(createLivePlayback());
-  const nodeObservation = useRef(createNodeObservation());
+  const [livePlayback] = useState(createLivePlayback);
+  const [nodeObservation] = useState(createNodeObservation);
   const [observationVersion, refreshObservation] = useReducer((version: number) => version + 1, 0);
   const nodeStatusesRef = useRef<NodeStatuses>({});
   const [clockNow, setClockNow] = useState(() => Date.now());
@@ -90,8 +92,10 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const [appearance, setAppearance] = useStoredAppearance("nodeflare-theme");
   const systemDark = useSystemDark();
   const liveConnectedRef = useRef(false);
-  const serversRef = useRef<Server[]>([]);
-  const cardCacheRef = useRef(new Map<string, {
+  const bootstrapRequest = useRef<AbortController | null>(null);
+  const lastSnapshotAt = useRef(0);
+  const serverIndex = useRef<ServerIndex>(new Map());
+  const [cardCache] = useState(() => new Map<string, {
     server: Server;
     live: LiveMetrics | undefined;
     result: Server;
@@ -111,39 +115,47 @@ export function AppProvider({ children }: { children: ReactNode }) {
   useFavicon(configReady ? config.logo_url : undefined);
 
   const [reload] = useState(() => createRefreshQueue(async (quiet) => {
+    if (quiet && document.hidden) return;
     if (!quiet) setLoading(true);
     if (demoMode) {
       setConfig(demoViewConfig);
-      serversRef.current = demoServers;
+      serverIndex.current = indexServers(demoServers);
       setServers(demoServers);
       setExchangeRates(demoExchangeRates);
       setError("");
       setLoading(false);
       return;
     }
+    const controller = new AbortController();
+    bootstrapRequest.current = controller;
     try {
-      const observationRequest = nodeObservation.current.beginSnapshot();
-      const result = await api.bootstrap();
+      const observationRequest = nodeObservation.beginSnapshot();
+      const result = await api.bootstrap(controller.signal);
+      if (controller.signal.aborted) return;
       // Set before any later request so server errors come back translated.
       setApiLocale(result.config.locale);
       setConfig(result.config);
       setConfigReady(true);
       // WebSocket callbacks can run before React commits the snapshot.
-      serversRef.current = result.servers;
+      const index = indexServers(result.servers);
+      serverIndex.current = index;
       setServers(result.servers);
       setExchangeRates(result.exchange_rates);
       setAccess(result.access);
-      nodeObservation.current.acceptSnapshot(observationRequest);
+      nodeObservation.acceptSnapshot(observationRequest);
+      lastSnapshotAt.current = Date.now();
       refreshObservation();
-      if (result.access !== "ok") {
-        setLiveMetrics({});
-      }
+      setLiveMetrics((current) => result.access === "ok" ? pruneLiveMetrics(current, index) : {});
       setError("");
     } catch (reason) {
+      if (controller.signal.aborted) return;
+      lastSnapshotAt.current = 0;
+      nodeObservation.failSnapshot();
+      refreshObservation();
       const status = reason instanceof ApiError ? reason.status : 0;
       if (status === 401 || status === 403) {
         setAccess(status === 401 ? "login" : "turnstile");
-        serversRef.current = [];
+        serverIndex.current = indexServers([]);
         setServers([]);
         setLiveMetrics({});
         setError(status === 403 && reason instanceof Error ? reason.message : "");
@@ -151,6 +163,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
         setError(reason instanceof Error ? reason.message : ui(localeRef.current, "无法加载节点状态", "Unable to load server status"));
       }
     } finally {
+      bootstrapRequest.current = null;
       setLoading(false);
     }
   }));
@@ -171,14 +184,9 @@ export function AppProvider({ children }: { children: ReactNode }) {
   useEffect(() => { void reload(); }, [reload]);
 
   useEffect(() => {
-    setLiveMetrics((current) => pruneLiveMetrics(current, servers));
-  }, [servers]);
-
-  useEffect(() => {
     if (access !== "ok" || demoMode) return;
     let stopped = false;
     let timer: number | undefined;
-    let lastSyncAt = Date.now();
 
     const canRefresh = () => !document.hidden && navigator.onLine !== false;
     const clearTimer = () => {
@@ -196,38 +204,32 @@ export function AppProvider({ children }: { children: ReactNode }) {
     const run = async () => {
       clearTimer();
       if (stopped || !canRefresh()) return;
-      const now = Date.now();
-      if (shouldSyncBootstrap(liveConnectedRef.current || isolatedTheme, now - lastSyncAt)) {
+      if (shouldSyncBootstrap(liveConnectedRef.current || isolatedTheme, Date.now() - lastSnapshotAt.current)) {
         await reload(true);
-        lastSyncAt = Date.now();
       }
       schedule();
     };
     const refreshNow = () => {
       clearTimer();
       if (stopped || !canRefresh()) return;
-      void reload(true).finally(() => {
-        if (stopped) return;
-        lastSyncAt = Date.now();
-        schedule();
-      });
+      void reload(true).finally(schedule);
     };
-    const handleVisibility = () => {
-      if (document.hidden) clearTimer();
-      else refreshNow();
+    const pause = () => {
+      clearTimer();
+      bootstrapRequest.current?.abort();
     };
-    const handleOffline = () => clearTimer();
+    const handleVisibility = () => document.hidden ? pause() : refreshNow();
 
     document.addEventListener("visibilitychange", handleVisibility);
     window.addEventListener("online", refreshNow);
-    window.addEventListener("offline", handleOffline);
+    window.addEventListener("offline", pause);
     schedule();
     return () => {
       stopped = true;
       clearTimer();
       document.removeEventListener("visibilitychange", handleVisibility);
       window.removeEventListener("online", refreshNow);
-      window.removeEventListener("offline", handleOffline);
+      window.removeEventListener("offline", pause);
     };
   }, [access, reload, isolatedTheme]);
 
@@ -236,21 +238,22 @@ export function AppProvider({ children }: { children: ReactNode }) {
     let timer: number | undefined;
     const tick = () => {
       setClockNow(Date.now());
-      const batch = livePlayback.current.take(serversRef.current);
+      const index = serverIndex.current;
+      const batch = livePlayback.take(index);
       if (!batch.length) return;
-      setLiveMetrics((current) => applyBatch(current, batch, serversRef.current));
-      nodeObservation.current.observe(batch.flatMap((update) => update.serverId ? [update.serverId] : []));
+      setLiveMetrics((current) => applyBatch(current, batch, index));
+      nodeObservation.observe(batch.flatMap((update) => update.serverId ? [update.serverId] : []));
       refreshObservation();
     };
     const sync = () => {
       window.clearInterval(timer);
       timer = undefined;
-      // available 只反映网络可达性，不再混入页面可见性：标签页隐藏不代表节点
-      // 掉线，卡片应保持切走前的状态，由快照新鲜度决定切回后是否直接恢复。
-      nodeObservation.current.setAvailable(navigator.onLine !== false);
+      // 切到后台时保留上一帧，只有浏览器断网才立即失去在线依据。
+      nodeObservation.setAvailable(navigator.onLine !== false);
+      nodeObservation.setHidden(document.hidden);
       refreshObservation();
       if (document.hidden || navigator.onLine === false) {
-        livePlayback.current.clear();
+        livePlayback.clear();
         return;
       }
       tick();
@@ -266,25 +269,24 @@ export function AppProvider({ children }: { children: ReactNode }) {
       window.removeEventListener("online", sync);
       window.removeEventListener("offline", sync);
     };
-  }, [access, isolatedTheme]);
+  }, [access, isolatedTheme, livePlayback, nodeObservation]);
 
   useEffect(() => {
     // The theme bridge owns its public sockets; the host only refreshes access/config.
     if (!configReady || access !== "ok" || demoMode || isolatedTheme) return;
     let active = true;
-    const playback = livePlayback.current;
     const disconnect = connectLive({ serverId: selectedId }, {
       onServerUpdated: () => { void reload(true); },
       onBatch: (updates) => {
-        playback.enqueue(updates, serversRef.current);
+        livePlayback.enqueue(updates, serverIndex.current);
       },
       onConnectedChange: (connected) => {
         liveConnectedRef.current = connected;
         setLiveConnected(connected);
-        nodeObservation.current.setConnected(connected);
+        nodeObservation.setConnected(connected);
         refreshObservation();
         if (!connected) {
-          playback.clear();
+          livePlayback.clear();
         }
         if (active && !connected && !document.hidden && navigator.onLine !== false) {
           void reload(true);
@@ -293,10 +295,10 @@ export function AppProvider({ children }: { children: ReactNode }) {
     });
     return () => {
       active = false;
-      playback.clear();
+      livePlayback.clear();
       disconnect();
     };
-  }, [access, configReady, reload, selectedId, isolatedTheme]);
+  }, [access, configReady, reload, selectedId, isolatedTheme, livePlayback, nodeObservation]);
 
   useEffect(() => {
     document.documentElement.classList.toggle("dark", dark);
@@ -328,21 +330,20 @@ export function AppProvider({ children }: { children: ReactNode }) {
   // stays referentially stable on quiet ticks. Status is kept separately so a
   // browser reconnection never rewrites the agent's timestamp or metric data.
   const liveServers = useMemo(() => {
-    const cache = cardCacheRef.current;
     const next = servers.map((server) => {
       const live = liveMetrics[server.id];
-      const cached = cache.get(server.id);
+      const cached = cardCache.get(server.id);
       if (cached && cached.server === server && cached.live === live) {
         return cached.result;
       }
       const merged = mergeServerLive(server, live);
-      cache.set(server.id, { server, live, result: merged });
+      cardCache.set(server.id, { server, live, result: merged });
       return merged;
     });
-    if (cache.size > next.length) {
+    if (cardCache.size > next.length) {
       const ids = new Set(next.map((server) => server.id));
-      for (const id of cache.keys()) {
-        if (!ids.has(id)) cache.delete(id);
+      for (const id of cardCache.keys()) {
+        if (!ids.has(id)) cardCache.delete(id);
       }
     }
     const previous = liveServersRef.current;
@@ -350,26 +351,30 @@ export function AppProvider({ children }: { children: ReactNode }) {
       && next.every((server, index) => server === previous[index]);
     liveServersRef.current = stable ? previous : next;
     return liveServersRef.current;
-  }, [liveMetrics, servers]);
+  }, [cardCache, liveMetrics, servers]);
 
   const nodeStatuses = useMemo(() => {
     const next: NodeStatuses = {};
+    const previous = nodeStatusesRef.current;
+    const restoring = nodeObservation.keepPrevious(clockNow);
     for (const server of liveServers) {
       // 每个节点用后端算好的窗口（站点下限与 3 个上报周期的较大者），
       // 而不是站点级的单一阈值：上报间隔长的节点不会被误判离线。
       const threshold = server.offline_after_seconds ?? config.offline_threshold_seconds;
       next[server.id] = demoMode
         ? isOnline(server, threshold, clockNow / 1000) ? "online" : "offline"
-        : nodeObservation.current.status(server, threshold, clockNow);
+        : nodeObservation.status(server, threshold, clockNow);
+      if (restoring && next[server.id] === "pending" && previous[server.id]) {
+        next[server.id] = previous[server.id];
+      }
     }
-    const previous = nodeStatusesRef.current;
     if (Object.keys(previous).length === liveServers.length
       && liveServers.every((server) => previous[server.id] === next[server.id])) return previous;
     nodeStatusesRef.current = next;
-    // Observation mutates behind a ref; its revision intentionally invalidates this cache.
+    // The observer keeps its own state. Its revision invalidates this cache.
     return next;
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [clockNow, config.offline_threshold_seconds, liveServers, observationVersion]);
+  }, [clockNow, config.offline_threshold_seconds, liveServers, nodeObservation, observationVersion]);
 
   useEffect(() => {
     if (!configReady) return;

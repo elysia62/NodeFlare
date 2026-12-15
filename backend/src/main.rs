@@ -11,6 +11,7 @@ mod notify;
 mod readiness;
 mod routes;
 mod security;
+mod snapshot;
 mod theme;
 mod totp;
 mod turnstile;
@@ -66,7 +67,9 @@ pub struct AppState {
     pub agents: RwLock<HashMap<String, websocket::AgentConnection>>,
     pub server_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     pub last_agent_reports: RwLock<HashMap<String, i64>>,
-    pub live_reports: RwLock<HashMap<String, models::AgentReport>>,
+    pub registration: Mutex<Option<routes::registration::Window>>,
+    pub snapshots: snapshot::ServerSnapshots,
+    pub live_reports: RwLock<models::LiveReports>,
     pub started_at: i64,
     pub dashboard_tx: broadcast::Sender<websocket::DashboardEvent>,
     pub database_maintenance: Mutex<()>,
@@ -96,7 +99,9 @@ impl AppState {
 
     pub async fn disconnect_agents(&self) {
         let agents = std::mem::take(&mut *self.agents.write().await);
+        self.registration.lock().await.take();
         self.live_reports.write().await.clear();
+        self.snapshots.clear().await;
         for connection in agents.into_values() {
             connection.signal_close();
         }
@@ -241,6 +246,8 @@ async fn main() -> Result<()> {
         agents: RwLock::new(HashMap::new()),
         server_locks: Mutex::new(HashMap::new()),
         last_agent_reports: RwLock::new(HashMap::new()),
+        registration: Mutex::new(None),
+        snapshots: Default::default(),
         live_reports: RwLock::new(HashMap::new()),
         started_at: db::now(),
         dashboard_tx,
@@ -314,6 +321,16 @@ async fn main() -> Result<()> {
         ));
 
     let protected = Router::new()
+        .route(
+            "/api/admin/notification-log",
+            get(routes::admin::notification_log),
+        )
+        .route(
+            "/api/admin/registration",
+            post(routes::registration::open)
+                .delete(routes::registration::close)
+                .get(routes::registration::status),
+        )
         .route("/api/admin/logout", post(routes::auth::logout))
         .route("/api/admin/sessions", get(routes::auth::sessions_get))
         .route(
@@ -328,6 +345,7 @@ async fn main() -> Result<()> {
             "/api/admin/servers",
             get(routes::admin::servers_get)
                 .post(routes::admin::servers_post)
+                .patch(routes::admin::servers_patch)
                 .delete(routes::admin::servers_delete),
         )
         .route(
@@ -428,6 +446,7 @@ async fn main() -> Result<()> {
                 post(routes::auth::verify_turnstile),
             )
             .route("/api/admin/login", post(routes::auth::login))
+            .route("/api/agent/register", post(routes::registration::register))
             .route("/api/agent/ws", get(websocket::agent::handle))
             .route("/api/ws", get(websocket::dashboard::handle))
             .merge(protected)
@@ -521,13 +540,41 @@ fn spawn_maintenance(state: Arc<AppState>) {
                     continue;
                 };
                 if tokio::time::Instant::now() >= next_renewal {
-                    if let Err(error) =
-                        db::queries::renew_expired_servers(&state.db, db::now()).await
-                    {
-                        tracing::error!(%error, "automatic server renewal failed");
+                    match db::queries::renew_expired_servers(&state.db, db::now()).await {
+                        Ok(count) if count > 0 => {
+                            state.snapshots.clear().await;
+                            if let Ok(settings) = db::load_settings(&state.db).await
+                                && settings.notification_enabled
+                                && settings.renewal_notifications
+                                && let Err(error) = db::queries::site_notification(
+                                    &state.db,
+                                    "自动续期",
+                                    &settings.site_name,
+                                    &format!("已自动续期 {count} 台节点"),
+                                    None,
+                                )
+                                .await
+                            {
+                                tracing::warn!(%error, "automatic renewal notification failed");
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(error) => tracing::error!(%error, "automatic server renewal failed"),
                     }
                     next_renewal =
                         tokio::time::Instant::now() + std::time::Duration::from_secs(12 * 60 * 60);
+                }
+                if maintenance_runs.is_multiple_of(60)
+                    && let Err(error) = sqlx::query(
+                        state
+                            .db
+                            .sql("DELETE FROM notification_log WHERE created_at<?"),
+                    )
+                    .bind(db::now() - 30 * 86400)
+                    .execute(state.db.pool())
+                    .await
+                {
+                    tracing::warn!(%error, "failed to prune delivery records");
                 }
                 if let Err(error) = db::cleanup_auth(&state.db).await {
                     tracing::error!(%error, "session cleanup failed");

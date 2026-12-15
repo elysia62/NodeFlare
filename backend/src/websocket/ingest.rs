@@ -1,29 +1,16 @@
 use crate::db::{
-    Database, now,
+    Database,
     queries::{self, AgentIdentity, PersistResult, TrafficState},
 };
 use crate::models::AgentReport;
 use anyhow::{Result, ensure};
-use nodeflare_telemetry::{MAX_BATCH_BYTES, MAX_SAMPLES};
-use std::collections::HashSet;
+use nodeflare_telemetry::{MAX_BATCH_BYTES, MAX_SAMPLES, validated_report_len};
 
 pub struct AgentIngest {
-    pub identity: AgentIdentity,
-    pub remote_ip: String,
-    pub buffer: AgentBuffer,
-}
-
-impl AgentIngest {
-    pub async fn flush(&mut self, db: &Database) -> Result<PersistResult> {
-        self.buffer.flush(db, &self.identity, &self.remote_ip).await
-    }
-}
-
-pub struct AgentBuffer {
+    identity: AgentIdentity,
+    remote_ip: String,
     pending: Vec<AgentReport>,
     pending_bytes: usize,
-    oldest_received_at: Option<i64>,
-    received_through: i64,
     persisted_through: i64,
     traffic: TrafficState,
 }
@@ -35,14 +22,14 @@ pub struct IngestResult {
     pub rejected: Vec<i64>,
 }
 
-impl AgentBuffer {
-    pub async fn new(db: &Database, server_id: &str) -> Result<Self> {
-        let traffic = queries::agent_traffic_state(db, server_id).await?;
+impl AgentIngest {
+    pub async fn new(db: &Database, identity: &AgentIdentity, remote_ip: &str) -> Result<Self> {
+        let traffic = queries::agent_traffic_state(db, &identity.server_id).await?;
         Ok(Self {
+            identity: identity.clone(),
+            remote_ip: remote_ip.to_owned(),
             pending: Vec::new(),
             pending_bytes: 0,
-            oldest_received_at: None,
-            received_through: traffic.timestamp,
             persisted_through: traffic.timestamp,
             traffic,
         })
@@ -51,44 +38,47 @@ impl AgentBuffer {
     pub async fn receive(
         &mut self,
         db: &Database,
-        identity: &AgentIdentity,
-        remote_ip: &str,
         mut reports: Vec<AgentReport>,
         persist: bool,
+        current: i64,
     ) -> Result<IngestResult> {
-        let current = now();
         ensure!(reports.len() <= MAX_SAMPLES, "too many telemetry samples");
-        let mut rejected = Vec::new();
-        reports.retain(|report| {
-            if queries::valid_agent_report(report, current) {
-                true
-            } else {
-                rejected.push(report.timestamp);
-                false
-            }
-        });
-        // A duplicate timestamp containing valid data must not be rejected.
-        let valid_timestamps: HashSet<_> = reports.iter().map(|report| report.timestamp).collect();
-        rejected.retain(|timestamp| !valid_timestamps.contains(timestamp));
-        rejected.sort_unstable();
-        rejected.dedup();
-        if !rejected.is_empty() {
-            tracing::warn!(server_id = %identity.server_id, count = rejected.len(), "discarded invalid telemetry samples");
-        }
         reports.sort_by_key(|report| report.timestamp);
-        reports.dedup_by_key(|report| report.timestamp);
-        reports.retain(|report| report.timestamp > self.received_through);
-        let bytes = reports.iter().try_fold(0_usize, |size, report| {
-            nodeflare_telemetry::serialized_json_len(report)
-                .map(|length| size.saturating_add(length))
-        })?;
+        let mut rejected = Vec::new();
+        let mut last_valid = None;
+        let mut bytes = 0;
+        reports.retain(|report| {
+            let timestamp = report.timestamp;
+            if last_valid == Some(timestamp) {
+                return false;
+            }
+            let Some(length) = validated_report_len(report, current) else {
+                if rejected.last() != Some(&timestamp) {
+                    rejected.push(timestamp);
+                }
+                return false;
+            };
+            // A valid duplicate supersedes any rejection for the same timestamp.
+            last_valid = Some(timestamp);
+            if rejected.last() == Some(&timestamp) {
+                rejected.pop();
+            }
+            if timestamp <= self.traffic.timestamp {
+                return false;
+            }
+            bytes += length;
+            true
+        });
+        if !rejected.is_empty() {
+            tracing::warn!(server_id = %self.identity.server_id, count = rejected.len(), "discarded invalid telemetry samples");
+        }
         ensure!(bytes <= MAX_BATCH_BYTES, "telemetry batch is too large");
         let mut acknowledgement = None;
         if !self.pending.is_empty()
             && (self.pending.len() + reports.len() > MAX_SAMPLES
                 || self.pending_bytes.saturating_add(bytes) > MAX_BATCH_BYTES)
         {
-            acknowledgement = Some(self.flush(db, identity, remote_ip).await?);
+            acknowledgement = Some(self.flush(db).await?);
         }
         let mut samples = Vec::with_capacity(reports.len());
         let mut latency = Vec::new();
@@ -96,8 +86,7 @@ impl AgentBuffer {
         // remembers a rollover, even before the pending batch reaches the DB.
         for report in &reports {
             let mut live = report.clone();
-            queries::apply_traffic(&mut live, &mut self.traffic, identity);
-            self.received_through = live.timestamp;
+            queries::apply_traffic(&mut live, &mut self.traffic, &self.identity);
             latency.extend(live.latency_results.iter().cloned());
             samples.push(live);
         }
@@ -105,13 +94,10 @@ impl AgentBuffer {
         if let Some(latest) = &mut latest {
             latest.latency_results = latency;
         }
-        if !reports.is_empty() && self.oldest_received_at.is_none() {
-            self.oldest_received_at = Some(current);
-        }
         self.pending.extend(reports);
         self.pending_bytes = self.pending_bytes.saturating_add(bytes);
         if persist || self.pending_bytes >= MAX_BATCH_BYTES || self.pending.len() >= MAX_SAMPLES {
-            acknowledgement = Some(self.flush(db, identity, remote_ip).await?);
+            acknowledgement = Some(self.flush(db).await?);
         }
         Ok(IngestResult {
             latest,
@@ -121,35 +107,26 @@ impl AgentBuffer {
         })
     }
 
-    async fn flush(
-        &mut self,
-        db: &Database,
-        identity: &AgentIdentity,
-        remote_ip: &str,
-    ) -> Result<PersistResult> {
+    pub async fn flush(&mut self, db: &Database) -> Result<PersistResult> {
         let Some(first) = self.pending.first() else {
-            return Ok(PersistResult {
-                reports: Vec::new(),
-                persisted: true,
-                persisted_through: self.persisted_through,
-                next_persist_after_ms: identity.report_interval.clamp(15, 3600) as u64 * 1000,
-            });
+            return Ok(PersistResult::new(
+                &self.identity,
+                self.persisted_through,
+                Vec::new(),
+            ));
         };
-        let batch_id = format!("{}:{}", first.timestamp, self.received_through);
-        let validation_now = self.oldest_received_at.unwrap_or_else(now);
-        let result = queries::save_agent_batch_at(
+        let batch_id = format!("{}:{}", first.timestamp, self.traffic.timestamp);
+        let result = queries::save_agent_batch(
             db,
-            identity,
+            &self.identity,
             &batch_id,
             &self.pending,
-            remote_ip,
-            validation_now,
+            &self.remote_ip,
         )
         .await?;
         self.persisted_through = result.persisted_through;
         self.pending.clear();
         self.pending_bytes = 0;
-        self.oldest_received_at = None;
         Ok(result)
     }
 }

@@ -110,7 +110,10 @@ function validValue(value: number): number | null {
 export function bucketSamples(points: readonly LatencySample[], windowSeconds: number, now = Date.now() / 1000): LatencyBucket[] {
   const samples = points
     .filter((point) => Number.isFinite(point.timestamp) && point.timestamp > 0)
-    .map((point) => ({ timestamp: point.timestamp, latency: validValue(point.latency_ms), loss: validValue(point.packet_loss) }))
+    .map((point) => ({
+      timestamp: point.timestamp, latency: validValue(point.latency_ms), loss: validValue(point.packet_loss),
+      valid: point.valid_count ?? 1, total: point.sample_count ?? 1,
+    }))
     .filter((point) => point.latency !== null || point.loss !== null)
     .sort((left, right) => left.timestamp - right.timestamp);
   if (!samples.length) return [];
@@ -148,8 +151,8 @@ export function bucketSamples(points: readonly LatencySample[], windowSeconds: n
     while (cursor < samples.length
       && (inclusive ? samples[cursor].timestamp <= bucketEnd : samples[cursor].timestamp < bucketEnd)) {
       const sample = samples[cursor];
-      if (sample.latency !== null) { latencySum += sample.latency; latencyCount += 1; }
-      if (sample.loss !== null) { lossSum += sample.loss; lossCount += 1; }
+      if (sample.latency !== null) { latencySum += sample.latency * sample.valid; latencyCount += sample.valid; }
+      if (sample.loss !== null) { lossSum += sample.loss * sample.total; lossCount += sample.total; }
       carriedAt = sample.timestamp;
       cursor += 1;
     }
@@ -191,7 +194,56 @@ export function lossBars(buckets: readonly LatencyBucket[], prefix: string, loca
   }));
 }
 
-export function averageOf(values: readonly number[]): number | null {
-  const valid = values.filter((value) => Number.isFinite(value) && value >= 0);
-  return valid.length ? valid.reduce((sum, value) => sum + value, 0) / valid.length : null;
+export function latencyAverages(points: readonly LatencySample[]) {
+  let sum = 0, valid = 0, losses = 0, total = 0;
+  for (const point of points) {
+    if (validValue(point.latency_ms) !== null) {
+      const n = point.valid_count ?? 1;
+      sum += point.latency_ms * n;
+      valid += n;
+    }
+    if (validValue(point.packet_loss) !== null) {
+      const n = point.sample_count ?? 1;
+      losses += point.packet_loss * n;
+      total += n;
+    }
+  }
+  return { latency: valid ? sum / valid : null, loss: total ? losses / total : null, valid, total };
+}
+
+// Only add live readings newer than the stored tail of that task and bucket.
+// A snapshot and the live stream can contain the same probe.
+export function mergeLatencySamples(history: readonly LatencySample[], live: readonly LatencySample[], interval: number | null, since: number) {
+  const buckets = new Map<string, LatencySample>();
+  const start = (ts: number) => interval ? Math.floor(ts / interval) * interval : 0;
+  const key = (p: LatencySample) => `${p.task_id}:${start(p.timestamp)}`;
+  for (const p of history) {
+    if ((p.last_timestamp ?? p.timestamp) >= since && p.timestamp > 0) buckets.set(key(p), p);
+  }
+  for (const p of [...live].sort((a, b) => a.timestamp - b.timestamp)) {
+    if (!(p.timestamp >= since && p.timestamp > 0)) continue;
+    const id = key(p);
+    const prev = buckets.get(id);
+    if (prev && p.timestamp <= (prev.last_timestamp ?? prev.timestamp)) continue;
+    const stats = latencyAverages(prev ? [prev, p] : [p]);
+    buckets.set(id, {
+      ...p, timestamp: start(p.timestamp) || p.timestamp, last_timestamp: p.timestamp,
+      latency_ms: stats.latency ?? -1, packet_loss: stats.loss ?? -1,
+      sample_count: stats.total, valid_count: stats.valid,
+    });
+  }
+  return [...buckets.values()].sort((a, b) => a.timestamp - b.timestamp);
+}
+
+export function latencyDistribution(samples: readonly LatencySample[]) {
+  const values = samples.map((p) => p.latency_ms).filter((v) => validValue(v) !== null);
+  if (!values.length) return null;
+  let changes = 0;
+  for (let i = 1; i < values.length; i++) changes += Math.abs(values[i] - values[i - 1]);
+  values.sort((a, b) => a - b);
+  return {
+    min: values[0], max: values[values.length - 1],
+    p50: values[Math.ceil(values.length * 0.5) - 1], p99: values[Math.ceil(values.length * 0.99) - 1],
+    jitter: values.length > 1 ? changes / (values.length - 1) : null,
+  };
 }

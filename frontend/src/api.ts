@@ -1,4 +1,4 @@
-import type { AdminServer, AlertRule, AlertRuleInput, Bootstrap, DatabaseMigrationResult, DatabaseStats, ExchangeRates, HistoryPoint, LatencySample, LatencyTask, LatencyTaskInput, LatencyTestPoint, LoginSession, RemoteTask, RemoteTaskCreated, RemoteTaskInput, ServerInput, Settings, TelegramSettings, TelegramSettingsInput, Theme, ThemeSettingsSchema, TotpSetup, TotpStatus, WebhookSettingsInput, WebhookSettingsView } from "./types";
+import type { AdminServer, AlertRule, AlertRuleInput, Bootstrap, DatabaseMigrationResult, DatabaseStats, ExchangeRates, HistoryPoint, LatencySample, LatencyTask, LatencyTaskInput, LatencyTestPoint, LoginSession, RemoteTask, RemoteTaskCreated, RemoteTaskInput, ServerInput, ServerPatch, Settings, TelegramSettings, TelegramSettingsInput, Theme, ThemeSettingsSchema, TotpSetup, TotpStatus, WebhookSettingsInput, WebhookSettingsView } from "./types";
 import { localizedError } from "./errors";
 import type { UiLocale } from "./locale";
 
@@ -82,14 +82,14 @@ function requestSignal(signal?: AbortSignal, timeoutMs = 15_000): AbortSignal {
 export const api = {
   rotateAgentToken: (id: string, proof: SensitiveProof) =>
     request<{ agent_token: string }>(`/api/admin/servers/${encodeURIComponent(id)}/agent-token/rotate`, { method: "POST", headers: sensitiveHeaders(proof) }, true),
-  bootstrap: () => request<Bootstrap>("/api/bootstrap", { cache: "no-store", signal: AbortSignal.timeout(15_000) }),
+  bootstrap: (signal?: AbortSignal) => request<Bootstrap>("/api/bootstrap", { cache: "no-store", signal: requestSignal(signal) }),
   exchangeRates: () => request<ExchangeRates>("/api/exchange-rates"),
   refreshExchangeRates: () => request<ExchangeRates>("/api/admin/exchange-rates/refresh", { method: "POST" }, true),
   adminServers: () => request<{ servers: AdminServer[] }>("/api/admin/servers", {}, true),
-  history: (id: string, hours: number, signal?: AbortSignal) =>
-    request<{ points: HistoryPoint[] }>(`/api/history/${encodeURIComponent(id)}?hours=${hours}`, { cache: "no-store", signal: requestSignal(signal) }),
-  latencyHistory: (id: string, hours: number, signal?: AbortSignal) =>
-    request<{ tasks: LatencyTestPoint[]; points: LatencySample[] }>(`/api/latency/${encodeURIComponent(id)}?hours=${hours}`, { cache: "no-store", signal: requestSignal(signal) }),
+  history: (id: string, hours: number, signal?: AbortSignal, points?: number) =>
+    request<{ points: HistoryPoint[] }>(`/api/history/${encodeURIComponent(id)}?hours=${hours}${points ? `&points=${points}` : ""}`, { cache: "no-store", signal: requestSignal(signal) }),
+  latencyHistory: (id: string, hours: number, signal?: AbortSignal, points?: number) =>
+    request<{ tasks: LatencyTestPoint[]; points: LatencySample[]; bucket_seconds: number | null }>(`/api/latency/${encodeURIComponent(id)}?hours=${hours}${points ? `&points=${points}` : ""}`, { cache: "no-store", signal: requestSignal(signal) }),
   verifyTurnstile: (token: string) =>
     request<void>("/api/turnstile/verify", { method: "POST", body: JSON.stringify({ token }) }),
   login: async (username: string, passwordDerived: string, turnstileToken: string, totpCode = "") => {
@@ -130,6 +130,9 @@ export const api = {
     request<void>(`/api/admin/alert-rules/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify(input) }, true),
   deleteAlertRule: (id: string) =>
     request<void>(`/api/admin/alert-rules/${encodeURIComponent(id)}`, { method: "DELETE" }, true),
+  notificationLog: () => request<Array<{
+    created_at: number; title: string; server_name: string; channel: string; failure: string;
+  }>>("/api/admin/notification-log", { cache: "no-store" }, true),
   telegramSettings: () => request<{ telegram: TelegramSettings | null }>("/api/admin/telegram", {}, true),
   saveTelegramSettings: (input: TelegramSettingsInput) =>
     request<void>("/api/admin/telegram", { method: "PUT", body: JSON.stringify(input) }, true),
@@ -175,6 +178,14 @@ export const api = {
       { method: "DELETE" },
       true,
     ),
+  registration: () => request<{ expires_at: number; remaining: number }>("/api/admin/registration", { cache: "no-store" }, true),
+  openRegistration: (group: string, limit: number) =>
+    request<{ code: string; expires_at: number; remaining: number }>("/api/admin/registration", {
+      method: "POST", body: JSON.stringify({ group, limit }),
+    }, true),
+  closeRegistration: () => request<void>("/api/admin/registration", { method: "DELETE" }, true),
+  updateServers: (ids: string[], patch: ServerPatch) =>
+    request<void>("/api/admin/servers", { method: "PATCH", body: JSON.stringify({ ids, patch }) }, true),
   deleteServers: (ids: string[]) =>
     request<void>("/api/admin/servers", {
       method: "DELETE",

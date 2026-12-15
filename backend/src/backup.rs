@@ -63,6 +63,7 @@ const BACKUP_TABLES: &[&str] = &[
 ];
 
 const CLEAR_TABLES: &[&str] = &[
+    "notification_log",
     "notification_deliveries",
     "notification_outbox",
     "server_install_tokens",
@@ -91,7 +92,7 @@ const POSTGRES_RESTORE_LOCK: &str = "LOCK TABLE settings, servers, metric_histor
     server_install_tokens, \
     server_latest_state, admin_2fa, remote_tasks, exchange_rates, sessions, dashboard_proofs, \
     server_traffic_state, latency_tasks, latency_task_servers, latency_results, alert_rules, \
-    alert_rule_servers, alert_states, notification_outbox, notification_deliveries, notification_telegram, themes, theme_previews \
+    alert_rule_servers, alert_states, notification_outbox, notification_deliveries, notification_log, notification_telegram, themes, theme_previews \
     IN ACCESS EXCLUSIVE MODE";
 
 pub struct DatabaseArchive {
@@ -849,7 +850,7 @@ async fn restore_table<R: Read + Seek + Send>(
             .fetch_all(&mut **transaction)
             .await?;
         for timezone in timezones {
-            if timezone.parse::<chrono_tz::Tz>().is_err() {
+            if crate::db::iana_timezone(&timezone).is_err() {
                 bail!("{table} 备份包含无效的流量重置时区");
             }
         }
@@ -1029,6 +1030,7 @@ pub async fn copy_database(source: &Database, target: &Database) -> Result<usize
             let mut tables = BACKUP_TABLES.to_vec();
             tables.push("server_install_tokens");
             tables.push("notification_deliveries");
+            tables.push("notification_log");
             let archive = export(&source, None, &tables).await?;
             restore(&target, archive.file, None, &tables).await
         })
@@ -1497,29 +1499,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires NODEFLARE_TEST_POSTGRES_URL with CREATE DATABASE permission"]
     async fn postgres_restores_nullable_batches_and_pending_notifications() {
-        let url = std::env::var("NODEFLARE_TEST_POSTGRES_URL").expect("PostgreSQL test URL");
-        let control = crate::db::connect(&url).await.unwrap();
-        assert!(control.is_postgres());
-        let name = format!("nodeflare_test_{}", uuid::Uuid::new_v4().simple());
-        sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}")))
-            .execute(control.pool())
-            .await
-            .unwrap();
-        let mut test_url = reqwest::Url::parse(&url).unwrap();
-        test_url.set_path(&name);
-        let target = crate::db::connect(test_url.as_str()).await.unwrap();
-        let task_target = target.clone();
-        let result = tokio::spawn(async move {
-            assert_nullable_batch_and_notification_restore(&task_target).await;
-        })
-        .await;
-        target.pool().close().await;
-        sqlx::query(sqlx::AssertSqlSafe(format!("DROP DATABASE {name}")))
-            .execute(control.pool())
-            .await
-            .unwrap();
-        control.pool().close().await;
-        result.unwrap();
+        crate::db::with_postgres(assert_nullable_batch_and_notification_restore).await;
     }
 
     #[tokio::test]
@@ -1581,7 +1561,7 @@ mod tests {
                 .unwrap()
                 .is_some()
         );
-        let points = crate::db::queries::history(&target, "node", 1)
+        let points = crate::db::queries::history(&target, "node", 1, None)
             .await
             .unwrap();
         assert_eq!(points.len(), 1);
@@ -1637,7 +1617,7 @@ mod tests {
                 .fetch_all(target.pool())
                 .await
                 .unwrap(),
-            vec![1, 2, 3]
+            vec![1, 2, 3, 4]
         );
         assert!(
             crate::db::queries::agent_identity(&source, "install-token")

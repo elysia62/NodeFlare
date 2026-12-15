@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import {
   applyBatch,
   createLivePlayback,
+  indexServers,
   liveLatencySamples,
   mergeLiveLatency,
   mergeLiveResults,
@@ -54,7 +55,7 @@ describe("applyBatch", () => {
         { ts: 1_011, data: { cpu: 12 } },
         { ts: 1_012, data: { cpu: 13 } },
       ],
-    }], [server()]);
+    }], indexServers([server()]));
 
     expect(next.s1.timestamp).toBe(1_012);
     expect(next.s1.metrics.cpu).toBe(13);
@@ -65,7 +66,7 @@ describe("applyBatch", () => {
     const next = applyBatch(current, [{
       serverId: "s1",
       samples: [{ ts: 900, data: { cpu: 5 } }],
-    }], [server({ timestamp: 1_000 })]);
+    }], indexServers([server({ timestamp: 1_000 })]));
 
     expect(next.s1).toBeUndefined();
     expect(next).toBe(current);
@@ -78,7 +79,7 @@ describe("applyBatch", () => {
     const next = applyBatch(current, [{
       serverId: "s1",
       samples: [{ ts: 1_070, data: { cpu: 12 } }, { ts: 1_010, data: { cpu: 11 } }],
-    }], [server()]);
+    }], indexServers([server()]));
 
     expect(next.s1.timestamp).toBe(1_070);
     expect(next.s1.metrics.cpu).toBe(12);
@@ -91,11 +92,11 @@ describe("applyBatch", () => {
       s2: { timestamp: 1_010, metrics: { cpu: 20 } },
     };
     const duplicate = [{ serverId: "s1", samples: [{ ts: 1_010, data: { cpu: 11 } }] }];
-    expect(applyBatch(current, duplicate, [server()])).toBe(current);
+    expect(applyBatch(current, duplicate, indexServers([server()]))).toBe(current);
     const next = applyBatch(current, [{
       serverId: "s1",
       samples: [{ ts: 1_011, data: { cpu: 12 } }],
-    }], [server()]);
+    }], indexServers([server()]));
     expect(next.s2).toBe(current.s2);
   });
 
@@ -106,7 +107,7 @@ describe("applyBatch", () => {
         ts: 1_010,
         data: { cpu: 11, latency_results: [{ task_id: "t1", timestamp: 1_010, latency_ms: 20, packet_loss: 0 }] },
       }],
-    }], [server()]);
+    }], indexServers([server()]));
 
     expect("latency_results" in next.s1.metrics).toBe(false);
     expect(next.s1.latencyResults).toHaveLength(1);
@@ -116,10 +117,10 @@ describe("applyBatch", () => {
       ts: timestamp,
       data: { cpu: timestamp, latency_results: [{ task_id: "t1", timestamp, latency_ms: timestamp, packet_loss: 0 }] },
     })) }];
-    const next = applyBatch({}, updates, [server()]);
+    const next = applyBatch({}, updates, indexServers([server()]));
     expect(next.s1.latencyResults?.map((sample) => sample.timestamp)).toEqual([100, 200, 300]);
     expect(next.s1.metrics.cpu).toBeUndefined();
-    expect(applyBatch(next, updates, [server()])).toBe(next);
+    expect(applyBatch(next, updates, indexServers([server()]))).toBe(next);
   });
 
   test("ignores removed nodes and invalid timestamps", () => {
@@ -127,14 +128,14 @@ describe("applyBatch", () => {
     expect(applyBatch(current, [
       { serverId: "removed", samples: [{ ts: 1_010, data: { cpu: 10 } }] },
       { serverId: "s1", samples: [{ ts: NaN, data: {} }, { ts: -1, data: {} }] },
-    ], [server()])).toBe(current);
+    ], indexServers([server()]))).toBe(current);
   });
 });
 
 describe("one-second card playback", () => {
   test("renders every real CPU and network sample from successive three-second uploads", () => {
     const queue = createLivePlayback();
-    const servers = [server()];
+    const servers = indexServers([server()]);
     let current: LiveMetricsMap = {};
     const displayed = [];
     for (let tick = 0; tick < 9; tick++) {
@@ -149,7 +150,7 @@ describe("one-second card playback", () => {
         }], servers, now);
       }
       current = applyBatch(current, queue.take(servers, now), servers);
-      const card = mergeServerLive(servers[0], current.s1);
+      const card = mergeServerLive(servers.get("s1")!, current.s1);
       displayed.push([card.cpu, card.net_in, card.net_out]);
     }
     expect(displayed).toEqual(Array.from({ length: 9 }, (_, index) => [
@@ -160,7 +161,7 @@ describe("one-second card playback", () => {
 
   test("deduplicates overlapping batches and never plays samples backwards", () => {
     const queue = createLivePlayback();
-    const servers = [server()];
+    const servers = indexServers([server()]);
     const updates = [{ serverId: "s1", samples: [1_003, 1_001, 1_002, 1_002].map((ts) => ({ ts, data: { cpu: ts } })) }];
     queue.enqueue(updates, servers, 0);
     expect(queue.take(servers, 0)[0].samples?.[0].ts).toBe(1_001);
@@ -173,7 +174,7 @@ describe("one-second card playback", () => {
 
   test("bounds replay delay after an outage while retaining latency results", () => {
     const queue = createLivePlayback();
-    const servers = [server()];
+    const servers = indexServers([server()]);
     queue.enqueue([{
       serverId: "s1",
       samples: Array.from({ length: 100 }, (_, index) => ({
@@ -193,22 +194,22 @@ describe("one-second card playback", () => {
     const queue = createLivePlayback();
     queue.enqueue([{ serverId: "s1", samples: [{
       ts: 1_001, data: { cpu: 99, latency_results: [{ task_id: "t1", timestamp: 1_001, latency_ms: 20, packet_loss: 0 }] },
-    }] }], [server()], 0);
-    const servers = [server({ timestamp: 1_005, cpu: 10 })];
+    }] }], indexServers([server()]), 0);
+    const servers = indexServers([server({ timestamp: 1_005, cpu: 10 })]);
     const state = applyBatch({}, queue.take(servers, 0), servers);
-    expect(mergeServerLive(servers[0], state.s1).cpu).toBe(10);
+    expect(mergeServerLive(servers.get("s1")!, state.s1).cpu).toBe(10);
     expect(state.s1.latencyResults).toHaveLength(1);
   });
 
   test("clears suspended queues, removes deleted nodes and drops stale metrics", () => {
     const queue = createLivePlayback();
-    const servers = [server()];
+    const servers = indexServers([server()]);
     const updates = [{ serverId: "s1", samples: [{ ts: 1_001, data: { cpu: 20 } }] }];
     queue.enqueue(updates, servers, 0);
     queue.clear();
     expect(queue.take(servers, 0)).toEqual([]);
     queue.enqueue(updates, servers, 0);
-    expect(queue.take([], 0)).toEqual([]);
+    expect(queue.take(indexServers([]), 0)).toEqual([]);
     expect(queue.take(servers, 0)).toEqual([]);
     queue.enqueue(updates, servers, 0);
     expect(queue.take(servers, 6_000)).toEqual([]);
@@ -282,10 +283,10 @@ describe("mergeLiveResults / mergeLiveLatency", () => {
 describe("pruneLiveMetrics", () => {
   test("removes deleted nodes while preserving retained state", () => {
     const current: LiveMetricsMap = { s1: { timestamp: 1, metrics: {} }, removed: { timestamp: 1, metrics: {} } };
-    const next = pruneLiveMetrics(current, [server()]);
+    const next = pruneLiveMetrics(current, indexServers([server()]));
     expect(Object.keys(next)).toEqual(["s1"]);
     expect(next.s1).toBe(current.s1);
-    expect(pruneLiveMetrics(next, [server()])).toBe(next);
+    expect(pruneLiveMetrics(next, indexServers([server()]))).toBe(next);
     expect(current.removed).toBeDefined();
   });
 });

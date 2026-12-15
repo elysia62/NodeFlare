@@ -106,7 +106,12 @@ pub async fn auth_middleware(
                 username: identity.username,
                 session_id: identity.id,
             });
-            next.run(request).await
+            let invalidate = business_write(request.method(), request.uri().path());
+            let response = next.run(request).await;
+            if invalidate {
+                state.snapshots.clear().await;
+            }
+            response
         }
         Ok(None) => ApiResponse::unauthorized("登录状态已过期").into_response(),
         Err(error) => ApiResponse::internal(error).into_response(),

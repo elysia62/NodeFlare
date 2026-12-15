@@ -13,6 +13,13 @@ import type { UiLocale } from "./locale";
  * use `{placeholders}` and are matched by pattern.
  */
 const MESSAGES: Record<string, string> = {
+  "分组、标签、上报间隔或拨测任务无效": "Invalid group, tags, reporting interval or probe",
+  "请选择要修改的字段": "Select a field to change",
+  "节点或拨测任务已删除，或节点的采集与写入间隔不匹配，未修改任何节点": "A node or probe no longer exists, or the intervals conflict. No changes were made.",
+  "维护结束时间必须晚于开始时间": "Maintenance must end after its start",
+  "批量注册数量或分组无效": "Invalid enrollment limit or group",
+  "节点名称无效": "Invalid server name",
+  "注册窗口已关闭或注册码无效": "Enrollment is closed or the code is invalid",
   "服务器内部错误": "Internal server error",
   "主题导航路径无效": "Invalid theme navigation path",
   "数据库备份 ZIP 上传失败": "Database backup upload failed",

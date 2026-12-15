@@ -237,6 +237,9 @@
 .usage-head .section-title { margin-bottom: 3px; }
 .usage-head-actions { display: flex; flex: 0 0 auto; align-items: center; gap: 7px; }
 .usage-toggle { min-width: 76px; }
+.delivery-list { max-height: 360px; overflow: auto; }
+.delivery-list .usage-table { table-layout: auto; }
+.delivery-list .usage-table th { position: sticky; top: 0; }
 .usage-table-wrap { overflow-x: auto; border: 1px solid var(--admin-border); border-radius: var(--radius-md); }
 .usage-table { width: 100%; border-collapse: collapse; table-layout: fixed; font-variant-numeric: tabular-nums; }
 .usage-table th, .usage-table td { height: 40px; border-bottom: 1px solid var(--admin-border); padding: 6px 9px; color: var(--admin-text); text-align: right; font-size: 12px; white-space: nowrap; }
@@ -392,6 +395,9 @@
   .theme-row-actions { justify-content: flex-start; }
   .usage-table th, .usage-table td { padding-inline: 5px; font-size: 11px; }
   .editor-modal, .install-modal, .latency-editor { padding: 15px 13px; }
+  .install-modal > header, .install-modal .form-actions { flex-wrap: wrap; }
+  .install-platform { display: grid; width: 100%; grid-template-columns: repeat(4, auto); }
+  .install-platform button { padding-inline: 4px; }
   .notification-fields { grid-template-columns: 1fr; }
   .notification-token-field { grid-column: auto; }
   .latency-task-row { padding-block: 8px; grid-template-columns: 70px minmax(0, 1fr) auto; }

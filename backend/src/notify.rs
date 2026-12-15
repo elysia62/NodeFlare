@@ -52,7 +52,7 @@ pub async fn evaluate_resource_alerts(
     server_id: &str,
     server_name: &str,
 ) -> Result<()> {
-    if !settings.notification_enabled {
+    if !settings.notification_enabled || settings.maintenance_window.active(server_id, db::now()) {
         return Ok(());
     }
     for evaluation in queries::evaluate_resource_rules(db, server_id).await? {
@@ -124,7 +124,11 @@ pub async fn run_periodic(
         return Ok(());
     }
     let current = db::now();
-    for server in queries::list_servers(db, true).await? {
+    let mut expiry = Vec::new();
+    for server in queries::servers_for_alerts(db).await? {
+        if settings.maintenance_window.active(&server.id, current) {
+            continue;
+        }
         if !server.offline_notify_disabled
             && let Some((offline, last_seen)) = offline_status(
                 server.timestamp,
@@ -170,7 +174,10 @@ pub async fn run_periodic(
                 && expires_at.saturating_sub(current)
                     <= settings.expiry_alert_days.saturating_mul(86_400);
             let key = format!("expiry:{}", server.id);
-            let message = expiring.then(|| {
+            if settings.expiry_digest && expiring {
+                expiry.push((expires_at, server.name.clone()));
+            }
+            let message = (expiring && !settings.expiry_digest).then(|| {
                 let days = expires_at.saturating_sub(current).saturating_add(86_399) / 86_400;
                 format!("预计还有 {days} 天到期")
             });
@@ -180,7 +187,7 @@ pub async fn run_periodic(
                     key: &key,
                     server_id: &server.id,
                     rule_id: None,
-                    active: expiring,
+                    active: expiring && !settings.expiry_digest,
                     details: serde_json::json!({"expires_at": expires_at}),
                     notification: message.as_deref().map(|text| queries::AlertNotification {
                         title: "服务器即将到期",
@@ -222,6 +229,34 @@ pub async fn run_periodic(
                     }),
                 }).await;
             }
+        }
+    }
+    if !expiry.is_empty() {
+        let zone = db::iana_timezone(&settings.notification_timezone)?;
+        let local = zone.to_datetime(jiff::Timestamp::from_second(current)?);
+        if local.hour() >= 9 {
+            expiry.sort();
+            let mut lines = expiry
+                .iter()
+                .take(12)
+                .map(|(time, name)| {
+                    let date = zone
+                        .to_datetime(jiff::Timestamp::from_second(*time)?)
+                        .date();
+                    Ok(format!("{date} · {name}"))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            if expiry.len() > 12 {
+                lines.push(format!("另有 {} 台", expiry.len() - 12));
+            }
+            queries::site_notification(
+                db,
+                "每日到期汇总",
+                &settings.site_name,
+                &lines.join("\n"),
+                Some(&local.date().to_string()),
+            )
+            .await?;
         }
     }
     Ok(())
@@ -283,33 +318,55 @@ pub async fn deliver_next(
     if telegram.is_none() && webhooks.is_empty() {
         return Ok(false);
     }
-    let Some(notification) = queries::next_notification(db).await? else {
+    let due = queries::due_notifications(db, &settings.maintenance_window).await?;
+    let Some(first) = due.first() else {
         return Ok(false);
     };
-    let completed = queries::delivered_notification_channels(db, &notification.id).await?;
+    let merge = matches!(
+        first.title.as_str(),
+        "服务器离线" | "服务器恢复在线" | "服务器即将到期"
+    );
+    let mut batch = Vec::new();
+    for item in &due {
+        if item.title != first.title || (!merge && !batch.is_empty()) {
+            continue;
+        }
+        batch.push((
+            item,
+            queries::delivered_notification_channels(db, &item.id).await?,
+        ));
+        if batch.len() == 8 {
+            break;
+        }
+    }
     let channels = telegram
         .as_ref()
         .map(|_| "telegram")
         .into_iter()
-        .chain(webhooks.keys().copied())
-        .filter(|channel| !completed.iter().any(|done| done == channel))
-        .collect::<Vec<_>>();
-    let id = notification.id.clone();
-    let attempts = notification.attempts;
+        .chain(webhooks.keys().copied());
     let site = settings.site_name.as_str();
     let tz = settings.notification_timezone.as_str();
     let telegram_ref = telegram.as_ref();
     let webhooks_ref = &webhooks;
-    let notification_ref = &notification;
-    let results = futures_util::future::join_all(channels.into_iter().map(|channel| async move {
+    let items = &batch;
+    let results = futures_util::future::join_all(channels.map(|channel| async move {
+        let pending = items
+            .iter()
+            .filter(|(_, done)| !done.iter().any(|c| c == channel))
+            .map(|(item, _)| *item)
+            .collect::<Vec<_>>();
+        if pending.is_empty() {
+            return (channel, pending, Ok(()));
+        }
+        let (name, message) = combined_message(&pending);
         let outcome = match channel {
             "telegram" => {
                 send_telegram(
                     telegram_ref.unwrap(),
                     client,
-                    &notification_ref.title,
-                    &notification_ref.server_name,
-                    &notification_ref.message,
+                    &first.title,
+                    &name,
+                    &message,
                     tz,
                 )
                 .await
@@ -319,10 +376,10 @@ pub async fn deliver_next(
                     webhook_client,
                     &webhooks_ref[channel],
                     &crate::webhook::Message {
-                        title: &notification_ref.title,
-                        node: &notification_ref.server_name,
-                        message: &notification_ref.message,
-                        event: notification_event(&notification_ref.title),
+                        title: &first.title,
+                        node: &name,
+                        message: &message,
+                        event: notification_event(&first.title),
                         site,
                     },
                     tz,
@@ -330,37 +387,77 @@ pub async fn deliver_next(
                 .await
             }
         };
-        (channel, outcome)
+        (channel, pending, outcome)
     }))
     .await;
 
-    let mut first_error = None;
-    for (channel, outcome) in results {
-        match outcome {
-            Ok(()) => {
-                queries::mark_notification_delivered(db, &id, channel).await?;
+    let mut failed = std::collections::HashSet::new();
+    for (channel, pending, outcome) in results {
+        let reason = outcome
+            .as_ref()
+            .err()
+            .map(delivery_failure)
+            .unwrap_or_default();
+        for item in pending {
+            if outcome.is_ok() {
+                queries::mark_notification_delivered(db, &item.id, channel).await?;
+            } else {
+                failed.insert(&item.id);
             }
-            Err(error) => {
-                if first_error.is_none() {
-                    first_error = Some(error.context(format!("{channel} notification failed")));
-                }
+            if let Err(error) =
+                queries::log_delivery(db, &item.title, &item.server_name, channel, &reason).await
+            {
+                tracing::warn!(%error, "delivery record failed");
             }
         }
     }
-    if let Some(error) = first_error {
-        queries::retry_notification(db, &id, attempts).await?;
-        tracing::warn!(%error, notification_id = id, "notification scheduled for retry");
-        return Ok(false);
+    for (item, _) in &batch {
+        if failed.contains(&item.id) {
+            queries::retry_notification(db, &item.id, item.attempts).await?;
+        } else {
+            queries::complete_notification(db, &item.id).await?;
+        }
     }
-    queries::complete_notification(db, &id).await?;
-    Ok(true)
+    Ok(failed.is_empty())
+}
+
+fn combined_message(items: &[&queries::PendingAlertNotification]) -> (String, String) {
+    if let [one] = items {
+        return (one.server_name.clone(), one.message.clone());
+    }
+    let lines = items
+        .iter()
+        .map(|item| format!("{} · {}", item.server_name, item.message))
+        .collect::<Vec<_>>();
+    (format!("{} 台节点", items.len()), lines.join("\n"))
+}
+
+// Keep request URLs, headers and third-party response bodies out of the log.
+fn delivery_failure(error: &anyhow::Error) -> String {
+    if let Some(e) = error.downcast_ref::<reqwest::Error>() {
+        if e.is_timeout() {
+            return "Timeout".into();
+        }
+        if e.is_connect() {
+            return "Connection failed".into();
+        }
+    }
+    let message = error.to_string();
+    if let Some((_, status)) = message.split_once("HTTP ")
+        && let Some(code) = status.get(..3).and_then(|s| s.parse::<u16>().ok())
+    {
+        return format!("HTTP {code}");
+    }
+    "Delivery rejected or invalid configuration".into()
 }
 
 fn notification_event(title: &str) -> &'static str {
     match title {
         "服务器离线" => "offline",
         "服务器恢复在线" => "online",
-        "服务器即将到期" => "expiry",
+        "服务器即将到期" | "每日到期汇总" => "expiry",
+        "管理员登录" => "login",
+        "自动续期" => "renewal",
         "流量告警" => "traffic",
         "资源告警" => "resource",
         "资源恢复" => "resource_recovery",
@@ -386,40 +483,6 @@ where
     }
     queries::complete_notification(db, &id).await?;
     Ok(true)
-}
-
-#[cfg(test)]
-async fn deliver_channels_with<F, Fut>(
-    db: &Database,
-    notification_id: &str,
-    channels: &[&'static str],
-    deliver: F,
-) -> Result<()>
-where
-    F: Fn(&'static str) -> Fut,
-    Fut: std::future::Future<Output = Result<()>>,
-{
-    let completed = queries::delivered_notification_channels(db, notification_id).await?;
-    let pending = channels
-        .iter()
-        .copied()
-        .filter(|channel| !completed.iter().any(|done| done == channel));
-    // Attempt every channel even when one is unavailable. Persist successes so
-    // an outage in any one service does not repeat successful notifications.
-    let results = futures_util::future::join_all(pending.map(|channel| {
-        let deliver = &deliver;
-        async move {
-            deliver(channel)
-                .await
-                .with_context(|| format!("{channel} notification failed"))?;
-            queries::mark_notification_delivered(db, notification_id, channel).await
-        }
-    }))
-    .await;
-    for result in results {
-        result?;
-    }
-    Ok(())
 }
 
 async fn send_telegram(
@@ -529,13 +592,15 @@ fn validate_settings(settings: &TelegramSettingsView) -> Result<()> {
 /// 用配置的时区格式化通知时间，输出 "2026-10-30 22:15:00"。
 /// 默认北京时间，非法时区回退到默认，避免通知因格式化失败而发不出去。
 pub(crate) fn format_notification_time(tz: &str) -> String {
-    let zone = tz
-        .trim()
-        .parse::<chrono_tz::Tz>()
-        .unwrap_or(chrono_tz::Asia::Shanghai);
-    chrono::DateTime::<chrono::Utc>::from(std::time::SystemTime::now())
-        .with_timezone(&zone)
-        .format("%Y-%m-%d %H:%M:%S")
+    notification_time_at(tz, jiff::Timestamp::now())
+}
+
+fn notification_time_at(tz: &str, time: jiff::Timestamp) -> String {
+    let zone = crate::db::iana_timezone(tz.trim()).unwrap_or_else(|_| {
+        jiff::tz::TimeZone::get(crate::db::DEFAULT_NOTIFICATION_TIMEZONE).unwrap()
+    });
+    zone.to_datetime(time)
+        .strftime("%Y-%m-%d %H:%M:%S")
         .to_string()
 }
 
@@ -590,17 +655,14 @@ mod tests {
     #[test]
     fn shanghai_is_eight_hours_ahead_of_utc() {
         // 确保不只是改了格式：同一时刻在不同时区下的小时必须真的不同。
-        let ts = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
-        let utc = chrono::DateTime::<chrono::Utc>::from(ts);
-        let sh = utc.with_timezone(&chrono_tz::Asia::Shanghai);
+        let ts = jiff::Timestamp::from_second(1_700_000_000).unwrap();
         assert_eq!(
-            utc.format("%Y-%m-%d %H:%M:%S").to_string(),
+            super::notification_time_at("UTC", ts),
             "2023-11-14 22:13:20"
         );
-        assert_eq!(
-            sh.format("%Y-%m-%d %H:%M:%S").to_string(),
-            "2023-11-15 06:13:20"
-        );
+        for zone in ["Asia/Shanghai", "Not/AZone", ""] {
+            assert_eq!(super::notification_time_at(zone, ts), "2023-11-15 06:13:20");
+        }
     }
 
     #[tokio::test]
@@ -669,29 +731,38 @@ mod tests {
             .await
             .unwrap();
         }
-        sqlx::query("INSERT INTO servers(id,name,token_hash,created_at,updated_at) VALUES ('node','Node','hash',1,1)")
-            .execute(db.pool()).await.unwrap();
-        crate::db::queries::record_alert(
-            &db,
-            crate::db::queries::AlertObservation {
-                key: "offline:node",
-                server_id: "node",
-                rule_id: None,
-                active: true,
-                details: serde_json::json!({}),
-                notification: Some(crate::db::queries::AlertNotification {
-                    title: "服务器离线",
-                    server_name: "Node",
-                    message: "Offline \"quoted\"\nNext line",
-                }),
-            },
-        )
-        .await
-        .unwrap();
-        let pending = crate::db::queries::next_notification(&db)
+        for (id, name) in [("one", "East"), ("two", "West")] {
+            sqlx::query(
+                "INSERT INTO servers(id,name,token_hash,created_at,updated_at) VALUES (?,?,?,1,1)",
+            )
+            .bind(id)
+            .bind(name)
+            .bind(id)
+            .execute(db.pool())
             .await
-            .unwrap()
             .unwrap();
+            crate::db::queries::record_alert(
+                &db,
+                crate::db::queries::AlertObservation {
+                    key: &format!("offline:{id}"),
+                    server_id: id,
+                    rule_id: None,
+                    active: true,
+                    details: serde_json::json!({}),
+                    notification: Some(crate::db::queries::AlertNotification {
+                        title: "服务器离线",
+                        server_name: name,
+                        message: "Offline \"quoted\"\nNext line",
+                    }),
+                },
+            )
+            .await
+            .unwrap();
+        }
+        let pending = crate::db::queries::due_notifications(&db, &Default::default())
+            .await
+            .unwrap();
+        assert_eq!(pending.len(), 2);
         let http = reqwest::Client::builder().no_proxy().build().unwrap();
         let settings = crate::db::load_settings(&db).await.unwrap();
         let activity = crate::activity::DatabaseActivity::default();
@@ -703,12 +774,14 @@ mod tests {
             assert!(futures_util::poll!(&mut exclusive).is_pending());
             release.notify_one();
             let _guard = exclusive.await.unwrap();
-            assert_eq!(
-                crate::db::queries::delivered_notification_channels(&db, &pending.id)
-                    .await
-                    .unwrap(),
-                vec!["bark"]
-            );
+            for event in &pending {
+                assert_eq!(
+                    crate::db::queries::delivered_notification_channels(&db, &event.id)
+                        .await
+                        .unwrap(),
+                    vec!["bark"]
+                );
+            }
         };
         let (delivered, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
             tokio::join!(delivery, maintenance)
@@ -731,6 +804,31 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+        let attempts: Vec<(String, String)> = sqlx::query_as(
+            "SELECT channel, failure FROM notification_log ORDER BY channel, failure",
+        )
+        .fetch_all(db.pool())
+        .await
+        .unwrap();
+        assert_eq!(
+            attempts,
+            [
+                ("bark".into(), "".into()),
+                ("bark".into(), "".into()),
+                ("discord".into(), "".into()),
+                ("discord".into(), "".into()),
+                ("discord".into(), "HTTP 503".into()),
+                ("discord".into(), "HTTP 503".into()),
+            ]
+        );
+        for event in &pending {
+            assert!(
+                crate::db::queries::delivered_notification_channels(&db, &event.id)
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+        }
         let received = received.lock().unwrap();
         assert_eq!(
             received
@@ -748,119 +846,97 @@ mod tests {
         );
         assert_eq!(received.len(), 3);
         for (_, body) in received.iter() {
-            assert_eq!(body["message"], "Offline \"quoted\"\nNext line");
+            let message = body["message"].as_str().unwrap();
+            for name in ["East", "West"] {
+                assert!(message.contains(&format!("{name} · Offline \"quoted\"\nNext line")));
+            }
             assert_eq!(body["event"], "offline");
         }
         server.abort();
     }
 
+    use super::{offline_status, traffic_milestones};
+
     #[tokio::test]
-    async fn a_failed_channel_does_not_repeat_successful_deliveries() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
+    async fn maintenance_pauses_retries_and_digest_is_sent_once_per_day() {
         let db = crate::db::connect("sqlite::memory:").await.unwrap();
-        db.migrate().await.unwrap();
-        sqlx::query("INSERT INTO servers(id,name,token_hash,created_at,updated_at) VALUES ('node','Node','hash',1,1)")
-            .execute(db.pool()).await.unwrap();
-        crate::db::queries::record_alert(
-            &db,
-            crate::db::queries::AlertObservation {
-                key: "offline:node",
-                server_id: "node",
-                rule_id: None,
-                active: true,
-                details: serde_json::json!({}),
-                notification: Some(crate::db::queries::AlertNotification {
-                    title: "服务器离线",
-                    server_name: "Node",
-                    message: "Offline",
-                }),
-            },
-        )
-        .await
-        .unwrap();
-        let pending = crate::db::queries::next_notification(&db)
-            .await
-            .unwrap()
-            .unwrap();
-        let telegram_count = AtomicUsize::new(0);
-        let bark_count = AtomicUsize::new(0);
-        let discord_count = AtomicUsize::new(0);
-        let first = super::deliver_channels_with(
-            &db,
-            &pending.id,
-            &["discord", "telegram", "bark"],
-            |channel| {
-                let telegram_count = &telegram_count;
-                let bark_count = &bark_count;
-                let discord_count = &discord_count;
-                async move {
-                    if channel == "discord" {
-                        discord_count.fetch_add(1, Ordering::Relaxed);
-                        anyhow::bail!("Discord is temporarily unavailable");
-                    } else if channel == "bark" {
-                        bark_count.fetch_add(1, Ordering::Relaxed);
-                    } else {
-                        telegram_count.fetch_add(1, Ordering::Relaxed);
-                    }
-                    Ok(())
-                }
-            },
-        )
-        .await;
-        assert!(first.is_err());
-        assert_eq!(telegram_count.load(Ordering::Relaxed), 1);
-        assert_eq!(bark_count.load(Ordering::Relaxed), 1);
-        assert_eq!(discord_count.load(Ordering::Relaxed), 1);
-        assert_eq!(
-            crate::db::queries::delivered_notification_channels(&db, &pending.id)
-                .await
-                .unwrap(),
-            vec!["bark", "telegram"]
-        );
-        super::deliver_next_with(&db, |notification| {
-            let db = &db;
-            let telegram_count = &telegram_count;
-            let bark_count = &bark_count;
-            let discord_count = &discord_count;
-            async move {
-                super::deliver_channels_with(
-                    db,
-                    &notification.id,
-                    &["discord", "telegram", "bark"],
-                    |channel| async move {
-                        if channel == "discord" {
-                            discord_count.fetch_add(1, Ordering::Relaxed);
-                        } else if channel == "bark" {
-                            bark_count.fetch_add(1, Ordering::Relaxed);
-                        } else {
-                            telegram_count.fetch_add(1, Ordering::Relaxed);
-                        }
-                        Ok(())
-                    },
-                )
-                .await
-            }
-        })
-        .await
-        .unwrap();
-        assert_eq!(telegram_count.load(Ordering::Relaxed), 1);
-        assert_eq!(bark_count.load(Ordering::Relaxed), 1);
-        assert_eq!(discord_count.load(Ordering::Relaxed), 2);
-        assert!(
-            crate::db::queries::next_notification(&db)
-                .await
-                .unwrap()
-                .is_none()
-        );
-        assert!(
-            crate::db::queries::delivered_notification_channels(&db, &pending.id)
-                .await
-                .unwrap()
-                .is_empty()
-        );
+        assert_maintenance_and_digest(&db).await;
     }
 
-    use super::{offline_status, traffic_milestones};
+    #[tokio::test]
+    #[ignore = "requires NODEFLARE_TEST_POSTGRES_URL with CREATE DATABASE permission"]
+    async fn postgres_maintenance_pauses_retries_and_digest_is_sent_once_per_day() {
+        crate::db::with_postgres(assert_maintenance_and_digest).await;
+    }
+
+    async fn assert_maintenance_and_digest(db: &crate::db::Database) {
+        use crate::db::queries;
+        db.migrate().await.unwrap();
+        sqlx::query(
+            "INSERT INTO servers(id,name,token_hash,created_at,updated_at) VALUES \
+            ('one','One','token1',1,1), ('two','Two','token2',1,1)",
+        )
+        .execute(db.pool())
+        .await
+        .unwrap();
+        let mut settings = crate::db::load_settings(db).await.unwrap();
+        settings.notification_enabled = true;
+        settings.offline_alert_minutes = 1;
+        let now = crate::db::now();
+        let reports = [("one".to_owned(), now - 120), ("two".to_owned(), now - 120)].into();
+        let window = crate::models::MaintenanceWindow {
+            start: now - 60,
+            end: now + 3600,
+            server_ids: vec!["one".into()],
+        };
+        settings.maintenance_window = window.clone();
+        super::run_periodic(db, &settings, &reports, now - 3600)
+            .await
+            .unwrap();
+        let due = queries::due_notifications(db, &Default::default())
+            .await
+            .unwrap();
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].server_name, "Two");
+
+        settings.maintenance_window = Default::default();
+        super::run_periodic(db, &settings, &reports, now - 3600)
+            .await
+            .unwrap();
+        let due = queries::due_notifications(db, &settings.maintenance_window)
+            .await
+            .unwrap();
+        assert_eq!(due.len(), 2);
+        let (name, text) = super::combined_message(&[&due[0], &due[1]]);
+        assert_eq!(name, "2 台节点");
+        assert!(text.contains("One · ") && text.contains("Two · "));
+
+        for day in ["2026-06-01", "2026-06-01", "2026-06-02"] {
+            queries::site_notification(db, "到期汇总", "site", "summary", Some(day))
+                .await
+                .unwrap();
+        }
+        queries::site_notification(db, "登录", "site", "login", None)
+            .await
+            .unwrap();
+        let pending = queries::due_notifications(db, &window).await.unwrap();
+        assert_eq!(pending.len(), 4);
+        assert_eq!(
+            pending
+                .iter()
+                .filter(|event| event.title == "到期汇总")
+                .count(),
+            2
+        );
+        assert!(pending.iter().all(|event| event.server_name != "One"));
+        assert_eq!(
+            queries::due_notifications(db, &Default::default())
+                .await
+                .unwrap()
+                .len(),
+            5
+        );
+    }
 
     #[tokio::test]
     async fn offline_alerts_start_only_after_the_first_valid_report() {

@@ -21,6 +21,12 @@ export interface BatchUpdate {
 const MAX_LIVE_LATENCY_RESULTS = 4096;
 const MAX_PLAYBACK_SAMPLES = 3;
 
+export type ServerIndex = ReadonlyMap<string, Server>;
+
+export function indexServers(servers: readonly Server[]): ServerIndex {
+  return new Map(servers.map((server) => [server.id, server]));
+}
+
 // Keep a short queue of real samples so a three-second upload can drive
 // one-second card updates. Long reconnect backlogs must not delay the live view.
 export function createLivePlayback() {
@@ -31,8 +37,7 @@ export function createLivePlayback() {
     receivedAt: number;
   }>();
   return {
-    enqueue(updates: readonly BatchUpdate[], servers: readonly Server[], now = Date.now()) {
-      const known = new Map(servers.map((server) => [server.id, server]));
+    enqueue(updates: readonly BatchUpdate[], known: ServerIndex, now = Date.now()) {
       for (const update of updates) {
         if (!update?.serverId || !Array.isArray(update.samples)) continue;
         const server = known.get(update.serverId);
@@ -58,8 +63,7 @@ export function createLivePlayback() {
         queues.set(server.id, queue);
       }
     },
-    take(servers: readonly Server[], now = Date.now()): BatchUpdate[] {
-      const known = new Map(servers.map((server) => [server.id, server]));
+    take(known: ServerIndex, now = Date.now()): BatchUpdate[] {
       const updates: BatchUpdate[] = [];
       for (const [serverId, queue] of queues) {
         const server = known.get(serverId);
@@ -155,10 +159,9 @@ function validSamples(samples: readonly LiveSample[]) {
 export function applyBatch(
   current: LiveMetricsMap,
   updates: readonly BatchUpdate[],
-  servers: readonly Server[],
+  knownServers: ServerIndex,
 ): LiveMetricsMap {
   let next = current;
-  const knownServers = new Map(servers.map((server) => [server.id, server]));
   for (const update of updates) {
     if (!update?.serverId || !Array.isArray(update.samples) || !update.samples.length) continue;
     const server = knownServers.get(update.serverId);
@@ -201,8 +204,7 @@ export function mergeServerLive(
   return { ...server, ...live.metrics, latency, timestamp: live.timestamp };
 }
 
-export function pruneLiveMetrics(current: LiveMetricsMap, servers: readonly Server[]): LiveMetricsMap {
-  const ids = new Set(servers.map((server) => server.id));
-  const entries = Object.entries(current).filter(([id]) => ids.has(id));
+export function pruneLiveMetrics(current: LiveMetricsMap, servers: ServerIndex): LiveMetricsMap {
+  const entries = Object.entries(current).filter(([id]) => servers.has(id));
   return entries.length === Object.keys(current).length ? current : Object.fromEntries(entries);
 }

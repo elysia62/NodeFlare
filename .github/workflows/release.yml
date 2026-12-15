@@ -164,17 +164,7 @@ jobs:
         run: bun run test:themes
       - name: Check browser test types
         run: bun run test:e2e:types
-      - name: Compare visual baselines
-        run: bun run test:visual
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: failure()
-        with:
-          name: browser-test-results
-          path: |
-            e2e-results/
-            e2e-report/
-          if-no-files-found: ignore
-      - name: Smoke test SQLite and PostgreSQL
+      - name: Test dashboard, live Agent, visual baselines and database migrations
         shell: bash
         env:
           POSTGRES_URL: postgres://nodeflare:SmokePostgresPassword123@127.0.0.1:5432/nodeflare_smoke
@@ -221,6 +211,7 @@ jobs:
             MONITOR_ADMIN_USERNAME=sqlite-smoke \
             MONITOR_ADMIN_PASSWORD=SmokePassword123 \
             MONITOR_AGENT_BINARY="$GITHUB_WORKSPACE/target/agent/debug/nodeflare-agent" \
+            MONITOR_BROWSER_TESTS=1 \
             MONITOR_MIGRATION_URL="$POSTGRES_URL" \
             MONITOR_MIGRATION_KIND=postgresql \
             sh scripts/smoke-test.sh
@@ -252,6 +243,14 @@ jobs:
             MONITOR_MIGRATION_URL="sqlite://$postgres_dir/round-trip.db" \
             MONITOR_MIGRATION_KIND=sqlite \
             sh scripts/smoke-test.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: failure()
+        with:
+          name: browser-test-results
+          path: |
+            e2e-results/
+            e2e-report/
+          if-no-files-found: ignore
 
   server:
     name: Server (${{ matrix.platform }})

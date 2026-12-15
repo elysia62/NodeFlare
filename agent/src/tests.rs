@@ -26,6 +26,31 @@ use super::connection_counts_from_netstat;
 use super::disk_device;
 
 #[test]
+fn spool_append_and_compaction_keep_the_same_json_lines() {
+    let path = download_probe_path("spool").with_extension("jsonl");
+    let reports: Vec<_> = (1..=32)
+        .map(|timestamp| Report {
+            timestamp,
+            cpu_model: "line\nbreak".into(),
+            ..Report::default()
+        })
+        .collect();
+    for report in &reports {
+        super::append_pending_spool(&path, report).unwrap();
+    }
+    let original = fs::read(&path).unwrap();
+    assert!(original.ends_with(b"\n"));
+    let reloaded = super::load_pending_spool(&path).unwrap();
+    assert_eq!(reloaded.len(), reports.len());
+    super::rewrite_pending_spool(&path, &reloaded).unwrap();
+    assert_eq!(fs::read(&path).unwrap(), original);
+    super::rewrite_pending_spool(&path, &reloaded[31..]).unwrap();
+    assert_eq!(super::load_pending_spool(&path).unwrap()[0].timestamp, 32);
+    super::rewrite_pending_spool(&path, &[]).unwrap();
+    assert!(!path.exists());
+}
+
+#[test]
 fn invalid_spooled_samples_are_removed_before_replay() {
     let now = 10_000;
     let good = Report {

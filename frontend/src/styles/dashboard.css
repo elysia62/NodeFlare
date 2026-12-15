@@ -222,6 +222,12 @@
 .latency-task-toggle em { flex: 0 0 auto; color: var(--muted-foreground); font-style: normal; font-variant-numeric: tabular-nums; }
 .latency-task-toggle.hidden { opacity: .35; }
 .latency-task-toggle.hidden:hover { opacity: .65; }
+.latency-distribution { margin: 8px 16px; font-size: 13px; }
+.latency-distribution summary { cursor: pointer; color: var(--primary); }
+.latency-distribution > div { overflow-x: auto; }
+.latency-distribution table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+.latency-distribution :is(th, td) { padding: 8px; white-space: nowrap; text-align: right; border-bottom: 1px solid var(--chart-grid); }
+.latency-distribution th:first-child { text-align: left; }
 .latency-line-chart { position: relative; width: 100%; height: 288px; padding: 16px 18px 10px 10px; }
 .latency-empty { display: grid; width: 100%; height: 100%; place-items: center; color: var(--muted-foreground); font-size: 13px; }
 .latency-empty-overlay { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; color: var(--muted-foreground); font-size: 12px; pointer-events: none; }
@@ -271,5 +277,12 @@
   .range-control { width: 100%; }
   .range-control button { flex: 0 0 auto; }
   .detail-chart > div { height: 192px; }
+  .latency-distribution table, .latency-distribution tbody { display: block; }
+  .latency-distribution thead { display: none; }
+  .latency-distribution tr { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); column-gap: 16px; padding: 7px 0; border-bottom: 1px solid var(--chart-grid); }
+  .latency-distribution :is(th, td) { padding: 4px 0; border: 0; white-space: normal; overflow-wrap: anywhere; }
+  .latency-distribution th { grid-column: 1 / -1; }
+  .latency-distribution td { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 3px 6px; }
+  .latency-distribution td::before { content: attr(data-label); color: var(--muted-foreground); }
   .latency-line-chart { height: 270px; padding: 12px 10px 8px 4px; }
 }

@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { installCommandFor } from "./InstallDialog";
+import { installCommandFor, registrationCommand } from "./InstallDialog";
 import { emptyServer, toInput, trafficTimezones, type AgentInstallInfo } from "./shared";
 import type { AdminServer } from "../../types";
 
@@ -8,6 +8,40 @@ const install: AgentInstallInfo = {
   agent_mirror: "",
   agent_remote_control: false,
 };
+
+describe("Batch enrollment", () => {
+  const origin = "https://panel.example.com";
+  test("Unix installers receive the issued token only after a valid response", () => {
+    for (const platform of ["linux", "macos", "freebsd"] as const) {
+      const command = registrationCommand("temporary", platform, origin);
+      expect(command).toContain("Bearer temporary");
+      expect(command).toContain('-t "$node_token" --disable-remote');
+      const stubs = [
+        'curl() { if [ "$1" = "-fsS" ]; then printf "%s" "$REPLY"; fi; }',
+        'fetch() { :; }',
+        'sudo() { printf "%s" "$*"; }',
+      ].join("\n");
+      const run = (reply: string) => Bun.spawnSync(["sh", "-c", stubs + "\n" + command], {
+        env: { ...process.env, REPLY: reply },
+      });
+      const token = "3a".repeat(32);
+      const valid = run(token);
+      expect(valid.exitCode).toBe(0);
+      expect(valid.stdout.toString()).toContain("-t " + token + " --disable-remote");
+      expect(run("<html>").exitCode).not.toBe(0);
+    }
+  });
+
+  const powershell = Bun.which("pwsh");
+  test.skipIf(!powershell)("PowerShell enrollment script parses", () => {
+    const script = registrationCommand("temporary", "windows", origin);
+    expect(script).toContain("-t $nodeToken -DisableRemote");
+    const parsed = Bun.spawnSync([powershell!, "-NoProfile", "-Command",
+      "$ErrorActionPreference = 'Stop'; [void][scriptblock]::Create($env:TEST_SCRIPT)"],
+      { env: { ...process.env, TEST_SCRIPT: script } });
+    expect(parsed.exitCode).toBe(0);
+  });
+});
 
 describe("Agent install command builder", () => {
   test("uses each platform's native downloader", () => {

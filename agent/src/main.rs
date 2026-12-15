@@ -27,7 +27,7 @@ use telemetry::{
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::env;
 use std::fs::{self, OpenOptions};
-use std::io::{self, BufRead, BufReader, ErrorKind, Read, Write};
+use std::io::{self, BufRead, BufReader, BufWriter, ErrorKind, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
@@ -94,7 +94,7 @@ const LIVE_RECONNECT_DELAY: Duration = Duration::from_secs(3);
 const LIVE_RECONNECT_MAX_DELAY: Duration = Duration::from_secs(60);
 const SPOOL_REWRITE_MIN_INTERVAL: Duration = Duration::from_secs(30);
 const LIVE_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-const LIVE_QUEUE_CAPACITY: usize = 720;
+const LIVE_QUEUE_CAPACITY: usize = telemetry::MAX_SAMPLES;
 const MAX_PENDING_SPOOL_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_PENDING_SPOOL_LINE_BYTES: usize = 1024 * 1024;
 const LIVE_ACK_READ_TIMEOUT: Duration = Duration::from_secs(5);
@@ -761,9 +761,9 @@ fn append_pending_spool(path: &Path, report: &Report) -> Result<()> {
     open.create(true).append(true);
     #[cfg(unix)]
     open.mode(0o600);
-    let mut file = open.open(path)?;
-    serde_json::to_writer(&mut file, report)?;
-    file.write_all(b"\n")?;
+    let mut line = serde_json::to_vec(report)?;
+    line.push(b'\n');
+    open.open(path)?.write_all(&line)?;
     Ok(())
 }
 
@@ -787,15 +787,17 @@ fn rewrite_pending_spool(path: &Path, samples: &[Report]) -> Result<()> {
     #[cfg(unix)]
     open.mode(0o600);
     let write_result = (|| -> Result<()> {
-        let mut file = open.open(&temporary)?;
+        let file = open.open(&temporary)?;
         #[cfg(unix)]
         fs::set_permissions(&temporary, fs::Permissions::from_mode(0o600))?;
+        let mut writer = BufWriter::new(file);
         for report in samples {
-            serde_json::to_writer(&mut file, report)?;
-            file.write_all(b"\n")?;
+            serde_json::to_writer(&mut writer, report)?;
+            writer.write_all(b"\n")?;
         }
-        file.sync_data()?;
-        drop(file);
+        writer.flush()?;
+        writer.get_ref().sync_data()?;
+        drop(writer);
         // fs::rename replaces the destination on Windows too, so no pre-delete is
         // needed here (same reasoning as write_remote_task_journal).
         fs::rename(&temporary, path)?;

@@ -1,17 +1,13 @@
-use super::super::Database;
-#[cfg(test)]
-use super::super::now;
+use super::super::{Database, now};
 use super::history::{HISTORY_AGGREGATE_COLUMNS, HistoryRow, aggregate_history};
 use super::{AgentIdentity, PersistResult, TrafficState};
-use crate::models::{AgentLatencyResult, AgentReport};
-use anyhow::{Context, Result};
+use crate::models::AgentReport;
+use anyhow::{Context, Result, ensure};
+use nodeflare_telemetry::MAX_SAMPLES;
 use sqlx::any::AnyArguments;
 use sqlx::{Any, Arguments, AssertSqlSafe, Row, Transaction};
 use std::collections::HashMap;
 
-use nodeflare_telemetry::AGENT_REPORT_MAX_AGE_SECONDS;
-#[cfg(test)]
-pub(crate) use nodeflare_telemetry::AGENT_REPORT_MAX_LATENCY_RESULTS;
 const HISTORY_INSERT_BATCH_ROWS: usize = 500;
 const LATENCY_INSERT_BATCH_ROWS: usize = 500;
 
@@ -26,49 +22,22 @@ impl Drop for InvalidateHistory<'_> {
     }
 }
 
-#[cfg(test)]
-pub async fn save_agent_batch(
+/// The buffer validates each arrival against its own clock. A pending batch can
+/// span several minutes, so no single validation time applies to every sample.
+pub(crate) async fn save_agent_batch(
     db: &Database,
     identity: &AgentIdentity,
     batch_id: &str,
     reports: &[AgentReport],
     remote_ip: &str,
 ) -> Result<PersistResult> {
-    save_agent_batch_at(
-        db,
-        identity,
-        batch_id,
-        reports,
-        remote_ip,
-        super::super::now(),
-    )
-    .await
-}
-
-pub(crate) async fn save_agent_batch_at(
-    db: &Database,
-    identity: &AgentIdentity,
-    batch_id: &str,
-    reports: &[AgentReport],
-    remote_ip: &str,
-    validation_now: i64,
-) -> Result<PersistResult> {
-    let mut reports = reports.to_vec();
-    reports.sort_by_key(|report| report.timestamp);
-    reports.dedup_by_key(|report| report.timestamp);
-    let current = validation_now;
-    reports.retain(|report| {
-        report.timestamp > 0
-            && report.timestamp >= current - AGENT_REPORT_MAX_AGE_SECONDS
-            && report.timestamp <= current + 300
-            && valid_agent_report(report, current)
-    });
-    if reports.is_empty() {
-        anyhow::bail!("report batch contains no valid samples");
-    }
-    if reports.len() > 720 {
-        anyhow::bail!("report batch exceeds 720 samples");
-    }
+    ensure!(!reports.is_empty(), "report batch contains no samples");
+    ensure!(reports.len() <= MAX_SAMPLES, "too many telemetry samples");
+    debug_assert!(
+        reports
+            .windows(2)
+            .all(|pair| pair[0].timestamp < pair[1].timestamp)
+    );
 
     let mut transaction = db.begin_write().await?;
     if db.is_postgres() {
@@ -87,28 +56,17 @@ pub(crate) async fn save_agent_batch_at(
         .as_ref()
         .and_then(|row| row.try_get::<i64, _>("latest_timestamp").ok())
         .unwrap_or(0);
-    if latest_row.as_ref().is_some_and(|row| {
+    let replay = latest_row.as_ref().is_some_and(|row| {
         row.try_get::<String, _>("last_batch_id").ok().as_deref() == Some(batch_id)
-    }) {
+    });
+    let start = reports.partition_point(|report| report.timestamp <= persisted_before);
+    if replay || start == reports.len() {
         transaction.rollback().await?;
-        return Ok(PersistResult {
-            reports: Vec::new(),
-            persisted: true,
-            persisted_through: persisted_before,
-            next_persist_after_ms: identity.report_interval.clamp(15, 3600) as u64 * 1000,
-        });
-    }
-    reports.retain(|report| report.timestamp > persisted_before);
-    if reports.is_empty() {
-        transaction.rollback().await?;
-        return Ok(PersistResult {
-            reports: Vec::new(),
-            persisted: true,
-            persisted_through: persisted_before,
-            next_persist_after_ms: identity.report_interval.clamp(15, 3600) as u64 * 1000,
-        });
+        return Ok(PersistResult::new(identity, persisted_before, Vec::new()));
     }
 
+    let mut reports = reports[start..].to_vec();
+    let current = now();
     let mut traffic = load_traffic_state(db, &mut *transaction, &identity.server_id).await?;
     // Read once under the transaction's write lock. A previous flush may have
     // cleared the corrections while the connection still holds the old identity.
@@ -134,7 +92,6 @@ pub(crate) async fn save_agent_batch_at(
         .execute(&mut *transaction)
         .await?;
     }
-    let report_interval = identity.report_interval.clamp(15, 3600);
 
     // Persistence/upload cadence is independent of the stored history resolution.
     let history_rows = aggregate_history(&reports, 60);
@@ -193,15 +150,8 @@ pub(crate) async fn save_agent_batch_at(
                 .unwrap_or(latest.timestamp),
         };
     transaction.commit().await?;
-    Ok(PersistResult {
-        reports,
-        persisted: true,
-        persisted_through,
-        next_persist_after_ms: report_interval as u64 * 1000,
-    })
+    Ok(PersistResult::new(&identity, persisted_through, reports))
 }
-
-pub(crate) use nodeflare_telemetry::valid_report as valid_agent_report;
 
 pub(crate) async fn load_traffic_state<'e, E>(
     db: &Database,
@@ -274,13 +224,17 @@ pub(crate) fn apply_traffic(
         apply_corrections(report, state, identity);
         return false;
     }
+    let timezone_name = identity
+        .reset_timezone
+        .iana_name()
+        .expect("validated IANA timezone");
     let cycle_key = traffic_cycle_key(
         report.timestamp,
         identity.reset_day,
-        identity.reset_timezone,
+        &identity.reset_timezone,
     );
-    let same_reset_rule = state.reset_day == identity.reset_day
-        && state.reset_timezone == identity.reset_timezone.name();
+    let same_reset_rule =
+        state.reset_day == identity.reset_day && state.reset_timezone == timezone_name;
     // An offline edit can already place the calibration in the current cycle.
     // Backfilled samples from the previous cycle still advance raw counters,
     // but must not rewind that cycle or expire its new calibration.
@@ -293,8 +247,11 @@ pub(crate) fn apply_traffic(
     }
     let awaiting_baseline = state.timestamp != 0
         && same_reset_rule
-        && traffic_cycle_key(state.timestamp, identity.reset_day, identity.reset_timezone)
-            < state.cycle_key;
+        && traffic_cycle_key(
+            state.timestamp,
+            identity.reset_day,
+            &identity.reset_timezone,
+        ) < state.cycle_key;
     // 换账期或换了重置规则都要重新开始计数。
     let rolled_over = state.timestamp != 0 && (state.cycle_key != cycle_key || !same_reset_rule);
     if state.timestamp == 0 {
@@ -323,7 +280,7 @@ pub(crate) fn apply_traffic(
     }
     state.cycle_key = cycle_key;
     state.reset_day = identity.reset_day;
-    state.reset_timezone = identity.reset_timezone.name().to_string();
+    state.reset_timezone = timezone_name.to_string();
     state.timestamp = report.timestamp;
     state.raw_rx = report.net_rx_total.max(0);
     state.raw_tx = report.net_tx_total.max(0);
@@ -564,21 +521,15 @@ pub(crate) fn history_merge_sql() -> String {
     updates.push("sample_count=metric_history.sample_count+excluded.sample_count".to_string());
     updates.join(",")
 }
-pub(crate) async fn save_latency_rows(
+async fn save_latency_rows(
     db: &Database,
     transaction: &mut Transaction<'_, Any>,
     server_id: &str,
     reports: &[AgentReport],
 ) -> Result<()> {
-    let mut unique = HashMap::<(String, i64), AgentLatencyResult>::new();
+    let mut unique = HashMap::new();
     for result in reports.iter().flat_map(|report| &report.latency_results) {
-        if !result.task_id.is_empty()
-            && result.timestamp > 0
-            && result.latency_ms.is_finite()
-            && result.packet_loss.is_finite()
-        {
-            unique.insert((result.task_id.clone(), result.timestamp), result.clone());
-        }
+        unique.insert((result.task_id.as_str(), result.timestamp), result);
     }
     let results = unique.into_values().collect::<Vec<_>>();
     for batch in results.chunks(LATENCY_INSERT_BATCH_ROWS) {
@@ -587,7 +538,7 @@ pub(crate) async fn save_latency_rows(
         let mut value_groups = Vec::with_capacity(batch.len());
         for result in batch {
             value_groups.push(placeholder_group(db, &mut parameter_index, 5));
-            for value in [result.task_id.clone(), server_id.to_string()] {
+            for value in [result.task_id.as_str(), server_id] {
                 arguments
                     .add(value)
                     .map_err(|error| anyhow::anyhow!("无法编码延迟结果数据库字段：{error}"))?;
@@ -619,29 +570,24 @@ pub(crate) async fn save_latency_rows(
     }
     Ok(())
 }
-pub(crate) fn traffic_cycle_key(timestamp: i64, reset_day: i64, timezone: chrono_tz::Tz) -> i64 {
-    use chrono::Datelike;
-    let Some(datetime) = chrono::DateTime::from_timestamp(timestamp, 0) else {
+pub(crate) fn traffic_cycle_key(
+    timestamp: i64,
+    reset_day: i64,
+    timezone: &jiff::tz::TimeZone,
+) -> i64 {
+    let Ok(timestamp) = jiff::Timestamp::from_second(timestamp) else {
         return 0;
     };
-    let date = datetime.with_timezone(&timezone).date_naive();
+    let date = timezone.to_datetime(timestamp).date();
     let year = i64::from(date.year());
     let month = i64::from(date.month());
     let day = i64::from(date.day());
-    let boundary = reset_day.clamp(1, 31).min(days_in_month(year, month));
+    let boundary = reset_day.clamp(1, 31).min(i64::from(date.days_in_month()));
     let current_month = year * 12 + month - 1;
     if day >= boundary {
         current_month
     } else {
         current_month - 1
-    }
-}
-pub(crate) fn days_in_month(year: i64, month: i64) -> i64 {
-    match month {
-        2 if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) => 29,
-        2 => 28,
-        4 | 6 | 9 | 11 => 30,
-        _ => 31,
     }
 }
 
@@ -650,47 +596,45 @@ mod traffic_tests {
     use super::*;
 
     fn timestamp(value: &str) -> i64 {
-        chrono::DateTime::parse_from_rfc3339(value)
-            .unwrap()
-            .timestamp()
+        value.parse::<jiff::Timestamp>().unwrap().as_second()
     }
 
     #[test]
     fn reset_uses_the_nodes_timezone_not_the_hosts_timezone() {
-        let utc = chrono_tz::UTC;
-        let shanghai = chrono_tz::Asia::Shanghai;
+        let utc = jiff::tz::TimeZone::UTC;
+        let shanghai = jiff::tz::TimeZone::get("Asia/Shanghai").unwrap();
         let before = timestamp("2026-09-30T15:59:59Z");
         let boundary = before + 1;
         assert_eq!(
-            traffic_cycle_key(before, 1, utc),
-            traffic_cycle_key(boundary, 1, utc)
+            traffic_cycle_key(before, 1, &utc),
+            traffic_cycle_key(boundary, 1, &utc)
         );
         assert_eq!(
-            traffic_cycle_key(before, 1, shanghai) + 1,
-            traffic_cycle_key(boundary, 1, shanghai)
+            traffic_cycle_key(before, 1, &shanghai) + 1,
+            traffic_cycle_key(boundary, 1, &shanghai)
         );
         let utc_boundary = timestamp("2026-10-01T00:00:00Z");
         assert_eq!(
-            traffic_cycle_key(utc_boundary - 1, 1, utc) + 1,
-            traffic_cycle_key(utc_boundary, 1, utc)
+            traffic_cycle_key(utc_boundary - 1, 1, &utc) + 1,
+            traffic_cycle_key(utc_boundary, 1, &utc)
         );
         // Non-integer-hour timezones also reset at their own midnight.
         let india_boundary = timestamp("2026-09-30T18:30:00Z");
-        let india = chrono_tz::Asia::Kolkata;
+        let india = jiff::tz::TimeZone::get("Asia/Kolkata").unwrap();
         assert_eq!(
-            traffic_cycle_key(india_boundary - 1, 1, india) + 1,
-            traffic_cycle_key(india_boundary, 1, india)
+            traffic_cycle_key(india_boundary - 1, 1, &india) + 1,
+            traffic_cycle_key(india_boundary, 1, &india)
         );
     }
 
     #[test]
     fn reset_follows_daylight_saving_and_short_months() {
-        let pacific = chrono_tz::America::Los_Angeles;
+        let pacific = jiff::tz::TimeZone::get("America/Los_Angeles").unwrap();
         for value in ["2026-01-15T08:00:00Z", "2026-07-15T07:00:00Z"] {
             let boundary = timestamp(value);
             assert_eq!(
-                traffic_cycle_key(boundary - 1, 15, pacific) + 1,
-                traffic_cycle_key(boundary, 15, pacific)
+                traffic_cycle_key(boundary - 1, 15, &pacific) + 1,
+                traffic_cycle_key(boundary, 15, &pacific)
             );
         }
         for value in [
@@ -700,8 +644,16 @@ mod traffic_tests {
         ] {
             let boundary = timestamp(value);
             assert_eq!(
-                traffic_cycle_key(boundary - 1, 31, chrono_tz::Asia::Shanghai) + 1,
-                traffic_cycle_key(boundary, 31, chrono_tz::Asia::Shanghai)
+                traffic_cycle_key(
+                    boundary - 1,
+                    31,
+                    &jiff::tz::TimeZone::get("Asia/Shanghai").unwrap()
+                ) + 1,
+                traffic_cycle_key(
+                    boundary,
+                    31,
+                    &jiff::tz::TimeZone::get("Asia/Shanghai").unwrap()
+                )
             );
         }
     }
@@ -714,12 +666,12 @@ mod traffic_tests {
             hidden: false,
             report_interval: 60,
             reset_day: 1,
-            reset_timezone: chrono_tz::UTC,
+            reset_timezone: jiff::tz::TimeZone::UTC,
             rx_correction: 500,
             tx_correction: 700,
         };
         let mut state = TrafficState {
-            cycle_key: traffic_cycle_key(boundary, 1, chrono_tz::UTC),
+            cycle_key: traffic_cycle_key(boundary, 1, &jiff::tz::TimeZone::UTC),
             reset_day: 1,
             reset_timezone: "UTC".into(),
             timestamp: boundary - 3,
@@ -753,7 +705,7 @@ mod traffic_tests {
             hidden: false,
             report_interval: 60,
             reset_day: 1,
-            reset_timezone: chrono_tz::Asia::Shanghai,
+            reset_timezone: jiff::tz::TimeZone::get("Asia/Shanghai").unwrap(),
             rx_correction: 131_000_000_000,
             tx_correction: 0,
         };
@@ -808,7 +760,7 @@ mod traffic_tests {
             hidden: false,
             report_interval: 60,
             reset_day: 1,
-            reset_timezone: chrono_tz::Asia::Shanghai,
+            reset_timezone: jiff::tz::TimeZone::get("Asia/Shanghai").unwrap(),
             rx_correction: 0,
             tx_correction: 0,
         };
@@ -832,7 +784,7 @@ mod traffic_tests {
         assert_eq!(state.reset_timezone, "Asia/Shanghai");
         // Tokyo is in the same month, but changing the configured reset rule
         // must still create a fresh baseline, just like changing reset_day.
-        identity.reset_timezone = chrono_tz::Asia::Tokyo;
+        identity.reset_timezone = jiff::tz::TimeZone::get("Asia/Tokyo").unwrap();
         let mut report = AgentReport {
             timestamp: boundary + 2,
             net_rx_total: 200,

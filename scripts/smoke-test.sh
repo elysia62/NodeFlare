@@ -109,12 +109,7 @@ printf '%s' "$bootstrap_json" | jq -e '.access == "ok" and (.servers | type == "
 config_json=$(printf '%s' "$bootstrap_json" | jq -c '.config')
 printf '%s' "$config_json" | jq -e '.site_name | length > 0' >/dev/null
 password_client_salt=$(printf '%s' "$config_json" | jq -er '.password_client_salt | select(length > 0)')
-password_derived=$(NODEFLARE_PASSWORD="$MONITOR_ADMIN_PASSWORD" NODEFLARE_SALT="$password_client_salt" bun -e '
-const encoder = new TextEncoder();
-const key = await crypto.subtle.importKey("raw", encoder.encode(process.env.NODEFLARE_PASSWORD), "PBKDF2", false, ["deriveBits"]);
-const bits = await crypto.subtle.deriveBits({ name: "PBKDF2", hash: "SHA-256", iterations: 600000, salt: encoder.encode(`nodeflare:${process.env.NODEFLARE_SALT}`) }, key, 256);
-console.log(Array.from(new Uint8Array(bits), byte => byte.toString(16).padStart(2, "0")).join(""));
-')
+password_derived=$(bun scripts/smoke-password.mts "$password_client_salt")
 step "login throttling"
 invalid_login_payload=$(jq -nc --arg username "$MONITOR_ADMIN_USERNAME" --arg password_derived "0000000000000000000000000000000000000000000000000000000000000000" '{username:$username,password_derived:$password_derived,turnstile_token:""}')
 attempt=1
@@ -316,10 +311,13 @@ MONITOR_BASE_URL="$MONITOR_BASE_URL" MONITOR_ADMIN_TOKEN="$admin_token" \
   MONITOR_LATENCY_TASK_ID="$latency_task_id" MONITOR_EXPECT_TASK_ASSIGNED=0 \
   MONITOR_CONFIG_ONLY=1 node scripts/websocket-smoke.mts
 
+if [ "${MONITOR_BROWSER_TESTS:-0}" = 1 ]; then
+  : "${MONITOR_AGENT_BINARY:?Browser tests require the real Agent}"
+fi
 if [ -n "${MONITOR_AGENT_BINARY:-}" ]; then
   step "real Agent failed-latency and persistence"
   request -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -X PATCH \
-    --data "$(printf '%s' "$server_input" | jq '.report_interval=15 | .collect_interval=3')" \
+    --data "$(printf '%s' "$server_input" | jq '.report_interval=15 | .collect_interval=3 | .auto_update=false')" \
     "$MONITOR_BASE_URL/api/admin/servers/$server_id" >/dev/null
   agent_latency_task_id=$(request -H "Authorization: Bearer $admin_token" \
     -H 'Content-Type: application/json' \
@@ -351,6 +349,11 @@ if [ -n "${MONITOR_AGENT_BINARY:-}" ]; then
     echo "Failed latency result was not persisted" >&2
     exit 1
   }
+  if [ "${MONITOR_BROWSER_TESTS:-0}" = 1 ]; then
+    step "dashboard, live Agent and visual baselines"
+    NODEFLARE_LIVE_URL="$MONITOR_BASE_URL" bun run test:e2e
+    kill -0 "$agent_pid"
+  fi
   kill "$agent_pid"
   wait "$agent_pid" 2>/dev/null || true
   agent_pid=

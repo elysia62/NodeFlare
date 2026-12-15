@@ -95,6 +95,23 @@ pub async fn login(
     )
     .await
     .map_err(ApiResponse::internal)?;
+    if settings.notification_enabled
+        && settings.login_notifications
+        && !state.database_activity.restart_required()
+    {
+        if let Err(error) = crate::db::queries::site_notification(
+            &state.db,
+            "管理员登录",
+            &settings.site_name,
+            &format!("{} · {}", settings.admin_username, client_ip),
+            None,
+        )
+        .await
+        {
+            tracing::warn!(%error, "login notification failed");
+        }
+        state.notification_wake.notify_one();
+    }
     let mut response = Json(LoginResponse {
         token: token.clone(),
     })

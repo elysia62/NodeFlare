@@ -2,7 +2,7 @@ use super::super::{Database, now};
 use super::AgentIdentity;
 use super::latency::latest_latency_map;
 use crate::auth;
-use crate::models::{AgentReport, ServerInput, ServerView};
+use crate::models::{AgentReport, LiveReports, ServerInput, ServerView};
 use anyhow::Result;
 use sqlx::Row;
 use std::collections::{HashMap, HashSet};
@@ -60,6 +60,11 @@ pub async fn renew_expired_servers(db: &Database, current: i64) -> Result<u64> {
     Ok(renewed_count)
 }
 
+pub async fn servers_for_alerts(db: &Database) -> Result<Vec<ServerView>> {
+    server_views(db, true, None).await
+}
+
+#[cfg(test)]
 pub async fn list_servers(db: &Database, include_hidden: bool) -> Result<Vec<ServerView>> {
     list_servers_with_live(db, include_hidden, &HashMap::new()).await
 }
@@ -82,7 +87,15 @@ fn offline_after_seconds(collect_interval: i64, site_threshold: i64) -> i64 {
 pub async fn list_servers_with_live(
     db: &Database,
     include_hidden: bool,
-    live: &HashMap<String, AgentReport>,
+    live: &LiveReports,
+) -> Result<Vec<ServerView>> {
+    server_views(db, include_hidden, Some(live)).await
+}
+
+async fn server_views(
+    db: &Database,
+    include_hidden: bool,
+    live: Option<&LiveReports>,
 ) -> Result<Vec<ServerView>> {
     let filter = if include_hidden {
         ""
@@ -103,13 +116,19 @@ pub async fn list_servers_with_live(
     let rows = sqlx::query(sqlx::AssertSqlSafe(statement.as_str()))
         .fetch_all(db.pool())
         .await?;
-    let latency = latest_latency_map(db, live).await?;
+    let mut latency = match live {
+        Some(reports) if !rows.is_empty() => {
+            latest_latency_map(db, reports, include_hidden).await?
+        }
+        _ => HashMap::new(),
+    };
     rows.into_iter()
         .map(|row| {
             let id: String = row.try_get("id")?;
             let persisted_timestamp: Option<i64> = row.try_get("latest_timestamp")?;
             let live_report = live
-                .get(&id)
+                .and_then(|reports| reports.get(&id))
+                .map(AsRef::as_ref)
                 .filter(|current| current.timestamp >= persisted_timestamp.unwrap_or(0));
             let persisted_report = if live_report.is_some() {
                 None
@@ -203,7 +222,7 @@ pub async fn list_servers_with_live(
                 disk_utilization: value(|r| r.disk_utilization),
                 disks: report.as_ref().map(|r| r.disks.clone()).unwrap_or_default(),
                 gpus: report.as_ref().map(|r| r.gpus.clone()).unwrap_or_default(),
-                latency: latency.get(&id).cloned().unwrap_or_default(),
+                latency: latency.remove(&id).unwrap_or_default(),
             })
         })
         .collect::<std::result::Result<Vec<_>, sqlx::Error>>()
@@ -298,16 +317,17 @@ pub async fn update_server(db: &Database, id: &str, input: &ServerInput) -> Resu
         return Ok(false);
     };
     let mut traffic = super::ingest::load_traffic_state(db, &mut *transaction, id).await?;
-    let timezone = input.reset_timezone.trim().parse::<chrono_tz::Tz>()?;
-    let cycle_key = super::ingest::traffic_cycle_key(timestamp, input.reset_day, timezone);
+    let timezone_name = input.reset_timezone.trim();
+    let timezone = crate::db::iana_timezone(timezone_name)?;
+    let cycle_key = super::ingest::traffic_cycle_key(timestamp, input.reset_day, &timezone);
     let reset = traffic.timestamp != 0
         && (traffic.cycle_key != cycle_key
             || traffic.reset_day != input.reset_day
-            || traffic.reset_timezone != timezone.name());
+            || traffic.reset_timezone != timezone_name);
     if reset {
         traffic.cycle_key = cycle_key;
         traffic.reset_day = input.reset_day;
-        traffic.reset_timezone = timezone.name().to_string();
+        traffic.reset_timezone = timezone_name.to_string();
         traffic.used_rx = 0;
         traffic.used_tx = 0;
         super::ingest::save_traffic_state(db, &mut transaction, id, &traffic).await?;
@@ -395,6 +415,62 @@ pub async fn delete_server(db: &Database, id: &str) -> Result<bool> {
         .execute(db.pool())
         .await?;
     Ok(result.rows_affected() > 0)
+}
+
+pub async fn patch_servers(
+    db: &Database,
+    ids: &[String],
+    patch: &crate::models::ServerPatch,
+) -> Result<bool> {
+    let mut tx = db.begin_write().await?;
+    let timestamp = now();
+    let task = patch.assign_task.as_ref().or(patch.remove_task.as_ref());
+    if let Some(task) = task {
+        let sql = if db.is_postgres() {
+            "SELECT id FROM latency_tasks WHERE id=? FOR UPDATE"
+        } else {
+            "SELECT id FROM latency_tasks WHERE id=?"
+        };
+        if sqlx::query(db.sql(sql))
+            .bind(task)
+            .fetch_optional(&mut *tx)
+            .await?
+            .is_none()
+        {
+            return Ok(false);
+        }
+    }
+    for id in ids {
+        let changed = sqlx::query(db.sql(
+            "UPDATE servers SET group_name=COALESCE(?,group_name),tags=COALESCE(?,tags), \
+             hidden=COALESCE(?,hidden),offline_notify_disabled=COALESCE(?,offline_notify_disabled), \
+             auto_update=COALESCE(?,auto_update),collect_interval=COALESCE(?,collect_interval), \
+             report_interval=COALESCE(?,report_interval),updated_at=? WHERE id=? \
+             AND COALESCE(?,collect_interval)<=COALESCE(?,report_interval) \
+             AND COALESCE(?,report_interval)<=COALESCE(?,collect_interval)*?"
+        )).bind(patch.group_name.as_deref().map(str::trim)).bind(patch.tags.as_deref().map(str::trim))
+          .bind(patch.hidden.map(i64::from)).bind(patch.offline_notify_disabled.map(i64::from))
+          .bind(patch.auto_update.map(i64::from)).bind(patch.collect_interval).bind(patch.report_interval)
+          .bind(timestamp).bind(id).bind(patch.collect_interval).bind(patch.report_interval)
+          .bind(patch.report_interval).bind(patch.collect_interval).bind(nodeflare_telemetry::MAX_SAMPLES as i64)
+          .execute(&mut *tx).await?;
+        if changed.rows_affected() != 1 {
+            tx.rollback().await?;
+            return Ok(false);
+        }
+        if let Some(task) = &patch.assign_task {
+            sqlx::query(db.sql("INSERT INTO latency_task_servers(task_id,server_id,assigned_at) VALUES(?,?,?) ON CONFLICT(task_id,server_id) DO NOTHING"))
+                .bind(task).bind(id).bind(timestamp).execute(&mut *tx).await?;
+        } else if let Some(task) = &patch.remove_task {
+            sqlx::query(db.sql("DELETE FROM latency_task_servers WHERE task_id=? AND server_id=?"))
+                .bind(task)
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
+        }
+    }
+    tx.commit().await?;
+    Ok(true)
 }
 
 pub async fn delete_servers(db: &Database, ids: &[String]) -> Result<()> {
@@ -509,7 +585,7 @@ pub async fn agent_identity(db: &Database, token: &str) -> Result<Option<AgentId
         // 时区非法（手改过数据库、从旧备份导入）时不能整体失败：那会让该节点的
         // agent 再也连不上，而修复它又需要后台本身能正常工作。回退到默认时区
         // 并留下日志，其余字段照常可用。
-        let reset_timezone = match stored_timezone.parse() {
+        let reset_timezone = match crate::db::iana_timezone(&stored_timezone) {
             Ok(timezone) => timezone,
             Err(_) => {
                 tracing::warn!(
@@ -517,8 +593,7 @@ pub async fn agent_identity(db: &Database, token: &str) -> Result<Option<AgentId
                     reset_timezone = %stored_timezone,
                     "invalid traffic reset timezone; falling back to the default"
                 );
-                crate::db::DEFAULT_NOTIFICATION_TIMEZONE
-                    .parse()
+                crate::db::iana_timezone(crate::db::DEFAULT_NOTIFICATION_TIMEZONE)
                     .expect("default timezone is a valid IANA name")
             }
         };

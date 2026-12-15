@@ -1,9 +1,12 @@
 pub use nodeflare_telemetry::{
-    DiskMetric as AgentDiskMetric, GpuMetric as AgentGpuMetric,
-    LatencyResult as AgentLatencyResult, Report as AgentReport,
+    DiskMetric as AgentDiskMetric, GpuMetric as AgentGpuMetric, Report as AgentReport,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
+
+/// Each cached report holds one latency result per task, sorted by task ID.
+pub type LiveReports = HashMap<String, Arc<AgentReport>>;
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -22,7 +25,7 @@ pub struct TurnstileVerifyRequest {
     pub token: String,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Default, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ServerInput {
     pub name: String,
@@ -53,6 +56,20 @@ pub struct ServerInput {
     pub agent_remote_control: bool,
     pub offline_notify_disabled: bool,
     pub auto_update: bool,
+}
+
+#[derive(Debug, Default, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct MaintenanceWindow {
+    pub start: i64,
+    pub end: i64,
+    pub server_ids: Vec<String>,
+}
+
+impl MaintenanceWindow {
+    pub fn active(&self, server_id: &str, now: i64) -> bool {
+        (self.start..self.end).contains(&now) && self.server_ids.iter().any(|id| id == server_id)
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -89,6 +106,10 @@ pub struct SettingsInput {
     pub turnstile_site_key: Option<String>,
     pub turnstile_secret_key: Option<String>,
     pub notification_enabled: Option<bool>,
+    pub login_notifications: Option<bool>,
+    pub expiry_digest: Option<bool>,
+    pub renewal_notifications: Option<bool>,
+    pub maintenance_window: Option<MaintenanceWindow>,
     pub notification_timezone: Option<String>,
     pub offline_alert_minutes: Option<i64>,
     pub expiry_alert_days: Option<i64>,
@@ -135,6 +156,10 @@ pub struct SettingsView {
     pub admin_password_configured: bool,
     pub turnstile_secret_key: String,
     pub notification_enabled: bool,
+    pub login_notifications: bool,
+    pub expiry_digest: bool,
+    pub renewal_notifications: bool,
+    pub maintenance_window: MaintenanceWindow,
     pub notification_timezone: String,
     pub offline_alert_minutes: i64,
     pub expiry_alert_days: i64,
@@ -302,6 +327,19 @@ pub struct LatencySample {
     pub timestamp: i64,
     pub latency_ms: f64,
     pub packet_loss: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sample_count: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub valid_count: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_timestamp: Option<i64>,
+}
+
+#[derive(Serialize)]
+pub struct LatencyHistory {
+    pub tasks: Vec<AgentLatencyTask>,
+    pub points: Vec<LatencySample>,
+    pub bucket_seconds: Option<i64>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -455,6 +493,27 @@ pub struct ServerOrderInput {
 #[serde(deny_unknown_fields)]
 pub struct ServerBatchInput {
     pub ids: Vec<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ServerPatch {
+    pub group_name: Option<String>,
+    pub tags: Option<String>,
+    pub hidden: Option<bool>,
+    pub offline_notify_disabled: Option<bool>,
+    pub auto_update: Option<bool>,
+    pub collect_interval: Option<i64>,
+    pub report_interval: Option<i64>,
+    pub assign_task: Option<String>,
+    pub remove_task: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ServerBatchUpdate {
+    pub ids: Vec<String>,
+    pub patch: ServerPatch,
 }
 
 #[derive(Debug, Deserialize)]

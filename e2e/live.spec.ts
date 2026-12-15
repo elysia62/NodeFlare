@@ -20,13 +20,17 @@ async function liveReady(page: import("@playwright/test").Page) {
   return Array.isArray(body?.servers) && body.servers.length > 0;
 }
 
+test.beforeEach(async ({ browserName, page }) => {
+  test.skip(browserName !== "chromium", "仅在 chromium 下运行");
+  const ready = await liveReady(page);
+  if (process.env.MONITOR_BROWSER_TESTS === "1") {
+    expect(ready, `集成测试后端 ${BASE} 缺少真实节点`).toBe(true);
+  } else {
+    test.skip(!ready, `后端 ${BASE} 无可用节点，跳过`);
+  }
+});
+
 test.describe("切标签页（真实数据）", () => {
-  test.skip(({ browserName }) => browserName !== "chromium", "仅在 chromium 下运行");
-
-  test.beforeEach(async ({ page }) => {
-    test.skip(!(await liveReady(page)), `后端 ${BASE} 无可用节点，跳过`);
-  });
-
   /**
    * 回归 7ce7805。快照宽限期为 30s，隐藏 3 秒属于「短暂切换」：
    * 卡片应当立即恢复既有状态，而不是退回「待刷新」等待下一批上报。
@@ -95,9 +99,10 @@ test.describe("切标签页（真实数据）", () => {
         document.dispatchEvent(new Event("visibilitychange"));
       });
 
-      // 新数据到达前，必须是 pending（待刷新）或 offline，绝不能谎报 online
+      // 先保留上次确认的画面。若快照和实时数据都未到达，缓冲结束后应明确显示未知。
       const card = dash.card(label);
-      await expect(card).toBeVisible();
+      await page.waitForTimeout(300);
+      await expect(card).toHaveClass(/online/, { timeout: 500 });
       await expect(card, "超过快照宽限期且未收到新数据时不应谎报在线").not.toHaveClass(/online/);
       await expect(card).toHaveClass(/pending|offline/);
     } finally {
@@ -112,12 +117,6 @@ test.describe("切标签页（真实数据）", () => {
 });
 
 test.describe("卡片跳转后返回看板（真实数据）", () => {
-  test.skip(({ browserName }) => browserName !== "chromium", "仅在 chromium 下运行");
-
-  test.beforeEach(async ({ page }) => {
-    test.skip(!(await liveReady(page)), `后端 ${BASE} 无可用节点，跳过`);
-  });
-
   /**
    * 详情页的 WS 只订阅单节点，看板快照可能因此超过 30s 宽限期。
    * 过去返回时会清空在线证据且不补快照，导致所有卡片闪"待刷新"。

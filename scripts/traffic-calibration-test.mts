@@ -49,6 +49,12 @@ export async function testTrafficCalibration(origin: string, context: BrowserCon
     let agent = await openAgent();
     send(agent, [sample(0, 100)], true);
     await expect.poll(async () => (await current()).timestamp).toBe(at);
+    // A rolled-back batch edit must leave the original live stream usable.
+    const rejected = await context.request.patch(origin + '/api/admin/servers', {
+      data: { ids: [node.id, 'missing'], patch: { hidden: true } },
+    });
+    assert.equal(rejected.status(), 409);
+    assert.equal((await current()).hidden, false);
     send(agent, [sample(1, 110)]);
     await expect.poll(totals).toEqual([10, 20]);
     await dashboard.goto(origin);

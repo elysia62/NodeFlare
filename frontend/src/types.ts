@@ -106,6 +106,9 @@ interface GpuMetric {
 export type TrafficLimitType = "sum" | "max" | "min" | "up" | "down";
 
 export interface LatencySample {
+  sample_count?: number;
+  valid_count?: number;
+  last_timestamp?: number;
   task_id: string;
   server_id: string;
   name: string;
@@ -254,6 +257,11 @@ export interface HistoryPoint {
   disk_utilization: number;
 }
 
+export type ServerPatch = Partial<Pick<ServerInput, "group_name" | "tags" | "hidden" | "offline_notify_disabled" | "auto_update" | "collect_interval" | "report_interval">> & {
+  assign_task?: string;
+  remove_task?: string;
+};
+
 export interface ServerInput {
   name: string;
   region: string;
@@ -289,6 +297,10 @@ export interface Settings extends Omit<Config, "password_client_salt"> {
   current_totp_code?: string;
   turnstile_secret_key: string;
   notification_enabled: boolean;
+  login_notifications: boolean;
+  expiry_digest: boolean;
+  renewal_notifications: boolean;
+  maintenance_window: { start: number; end: number; server_ids: string[] };
   notification_timezone: string;
   offline_alert_minutes: number;
   expiry_alert_days: number;

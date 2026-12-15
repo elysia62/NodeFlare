@@ -13,22 +13,16 @@
 
 ## 环境准备
 
-系统 Chromium（Debian 包，无需再下载 Playwright 自带的 ~150MB 浏览器）：
+安装锁文件对应的 Chromium 和运行依赖。默认使用 Playwright 管理的浏览器和仓库内的测试字体。
 
 ```bash
-apt-get install -y chromium fonts-noto-cjk
+bunx playwright install --with-deps chromium
 ```
-
-`fonts-noto-cjk` 是必需的：界面全中文，缺字体会渲染成方块，视觉基线失去意义。
-
-Playwright 通过 `playwright.config.ts` 里的 `executablePath` 指向 `/usr/bin/chromium`。
 
 ## 运行
 
 ```bash
 # 视觉回归（demo 模式，只需前端 dev server）
-bun run --cwd frontend dev            # 另开终端
-bunx playwright install --with-deps chromium
 bun run test:visual
 
 # 全部 e2e（含真实数据用例，需要后端 + agent 上报）
@@ -47,7 +41,9 @@ bun run test:visual:update
 | `dashboard.spec.ts` | 仅前端 | 渲染、详情页导航、切标签页不闪待刷新 |
 | `live.spec.ts` | 后端 + agent | 真实数据流下的切标签页行为 |
 
-`live.spec.ts` 在后端不可用或没有节点时自动跳过。
+本地单独运行时，`live.spec.ts` 在后端不可用或没有节点时自动跳过。CI 在 SQLite 冒烟测试中设置 `MONITOR_BROWSER_TESTS=1`，等真实 Agent 的拨测数据落库后运行完整的 `bun run test:e2e`。此时缺少节点会导致测试失败。
+
+长时间离开用例会隐藏标签页 35 秒，使旧快照超过 30 秒有效期。测试同时暂缓恢复后的 HTTP 快照和 WebSocket 上报，检查返回 300 毫秒时仍显示上次状态，约 2 秒后进入待刷新，再放行快照验证自动恢复。另有用例覆盖详情页仅订阅单个节点时返回看板的行为。
 
 ## 为什么视觉基线有两组
 
@@ -81,7 +77,7 @@ demo 模式的状态判定走的是另一条分支：
 ```ts
 next[server.id] = demoMode
   ? isOnline(server, threshold, clockNow / 1000)   // 纯时间戳，永不返回 pending
-  : nodeObservation.current.status(server, threshold, clockNow);  // 快照/流证据交互
+  : nodeObservation.status(server, threshold, clockNow);  // 快照/流证据交互
 ```
 
 因此 `dashboard.spec.ts` 里的切换用例只验证「UI 不崩」，**对 `7ce7805` 那类回归没有防护力**。真正起作用的是 `live.spec.ts`——已实测：临时还原到有 bug 的 `nodeStatus.ts` 后，该用例失败并报出「待刷新」。
@@ -117,3 +113,5 @@ next[server.id] = demoMode
 ## 主题隔离集成测试
 
 先构建前后端，再运行 `bun run test:themes`。测试自行启动临时 SQLite 服务，覆盖详情深链接、普通链接、路由跳转、前进后退、带详情路径的预览、沙箱主题模块/CSS、只读 fetch、WebSocket 心跳、私有看板登录边界以及直接打开主题文件的隔离；也检查恢复上传的并发限制与中途断开后的锁释放。测试不会连接现有部署。
+
+同一命令在 390 像素宽的窗口中检查批量注册、停止注册、四种平台的安装命令和批量编辑，并验证公开快照隔离与通知记录。用 `MONITOR_BENCHMARK=1 bun run test:themes` 可额外测量 10 和 100 个临时节点分别在 1 个和 16 个并发客户端下的看板快照请求。每轮等待缓存过期后开始，输出整轮请求和解析 JSON 的总耗时。

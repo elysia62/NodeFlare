@@ -15,7 +15,7 @@ use std::sync::Arc;
 pub(crate) struct BootstrapResponse {
     config: PublicConfig,
     access: &'static str,
-    servers: Vec<serde_json::Value>,
+    servers: Arc<serde_json::value::RawValue>,
     exchange_rates: Option<crate::models::ExchangeRatesView>,
 }
 
@@ -94,17 +94,13 @@ pub async fn bootstrap(
         return Ok(Json(BootstrapResponse {
             config,
             access: access.name(),
-            servers: Vec::new(),
+            servers: serde_json::value::to_raw_value(&Vec::<serde_json::Value>::new())
+                .map_err(ApiResponse::internal)?
+                .into(),
             exchange_rates: None,
         }));
     }
-    let live = state.live_reports.read().await.clone();
-    let servers = crate::db::queries::list_servers_with_live(&state.db, false, &live)
-        .await
-        .map_err(ApiResponse::internal)?
-        .into_iter()
-        .map(public_server)
-        .collect();
+    let servers = state.snapshots.get(&state, false).await?;
     let exchange_rates = crate::exchange::current(&state.db)
         .await
         .map_err(ApiResponse::internal)?;
@@ -151,9 +147,14 @@ pub async fn history(
         .get("hours")
         .and_then(|value| value.parse().ok())
         .unwrap_or(24);
-    let points = crate::db::queries::history(&state.db, &server_id, hours)
-        .await
-        .map_err(ApiResponse::internal)?;
+    let points = crate::db::queries::history(
+        &state.db,
+        &server_id,
+        hours,
+        query.get("points").and_then(|v| v.parse().ok()),
+    )
+    .await
+    .map_err(ApiResponse::internal)?;
     Ok(Json(serde_json::json!({"points": points})).into_response())
 }
 
@@ -171,10 +172,15 @@ pub async fn latency_history(
         .get("hours")
         .and_then(|value| value.parse().ok())
         .unwrap_or(24);
-    let (tasks, points) = crate::db::queries::latency_history(&state.db, &server_id, hours)
-        .await
-        .map_err(ApiResponse::internal)?;
-    Ok(Json(serde_json::json!({"tasks": tasks, "points": points})).into_response())
+    let history = crate::db::queries::latency_history(
+        &state.db,
+        &server_id,
+        hours,
+        query.get("points").and_then(|v| v.parse().ok()),
+    )
+    .await
+    .map_err(ApiResponse::internal)?;
+    Ok(Json(history).into_response())
 }
 
 /// Shares a budget between history queries for one caller and one valid node.
@@ -288,7 +294,7 @@ const PUBLIC_SERVER_FIELDS: [&str; 50] = [
     "latency",
 ];
 
-fn public_server(server: crate::models::ServerView) -> serde_json::Value {
+pub(crate) fn public_server(server: crate::models::ServerView) -> serde_json::Value {
     let mut value = serde_json::to_value(server).unwrap_or_else(|_| serde_json::json!({}));
     if let Some(object) = value.as_object_mut() {
         object.retain(|key, _| PUBLIC_SERVER_FIELDS.contains(&key.as_str()));

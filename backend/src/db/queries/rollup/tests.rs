@@ -132,10 +132,13 @@ async fn assert_tiers(db: &Database) {
         assert!((row.get::<f64, _>("latency_ms") - 70.0).abs() < 1e-9);
         assert_eq!(row.get::<f64, _>("packet_loss"), 25.0);
     }
-    let points = history(db, "node", 90 * 24).await.unwrap();
+    let points = history(db, "node", 90 * 24, None).await.unwrap();
     assert_eq!(points.iter().map(|p| p.sample_count).sum::<i64>(), 12);
     assert!(points.iter().all(|p| p.cpu == 45.0 && p.cpu_max == 80.0));
-    let (_, points) = latency_history(db, "node", 90 * 24).await.unwrap();
+    let points = latency_history(db, "node", 90 * 24, None)
+        .await
+        .unwrap()
+        .points;
     assert_eq!(points.len(), 3);
     assert!(
         points
@@ -257,28 +260,7 @@ async fn compaction_is_bounded_and_concurrent_passes_do_not_duplicate_samples() 
 #[tokio::test]
 #[ignore = "requires NODEFLARE_TEST_POSTGRES_URL with CREATE DATABASE permission"]
 async fn postgres_history_tiers_preserve_weights_peaks_and_counters() {
-    let url = std::env::var("NODEFLARE_TEST_POSTGRES_URL").unwrap();
-    let control = crate::db::connect(&url).await.unwrap();
-    let name = format!("nodeflare_rollup_{}", uuid::Uuid::new_v4().simple());
-    sqlx::query(AssertSqlSafe(format!("CREATE DATABASE {name}")))
-        .execute(control.pool())
-        .await
-        .unwrap();
-    let mut url = reqwest::Url::parse(&url).unwrap();
-    url.set_path(&name);
-    let db = crate::db::connect(url.as_str()).await.unwrap();
-    let test_db = db.clone();
-    let result = tokio::spawn(async move {
-        assert_tiers(&test_db).await;
-    })
-    .await;
-    db.pool().close().await;
-    sqlx::query(AssertSqlSafe(format!("DROP DATABASE {name}")))
-        .execute(control.pool())
-        .await
-        .unwrap();
-    control.pool().close().await;
-    result.unwrap();
+    crate::db::with_postgres(assert_tiers).await;
 }
 
 #[tokio::test]
@@ -291,7 +273,10 @@ async fn latency_queries_weight_summaries_and_keep_retention_boundary_buckets() 
     sqlx::query(db.sql("INSERT INTO latency_results(task_id,server_id,timestamp,latency_ms,packet_loss) VALUES ('task','node',?,200.0,0.0)"))
         .bind(base+3601).execute(db.pool()).await.unwrap();
     compact(&db, current).await;
-    let (_, points) = latency_history(&db, "node", 90 * 24).await.unwrap();
+    let points = latency_history(&db, "node", 90 * 24, None)
+        .await
+        .unwrap()
+        .points;
     assert_eq!(points.len(), 1);
     assert!((points[0].latency_ms - 102.5).abs() < 1e-9);
     assert_eq!(points[0].packet_loss, 20.0);
@@ -305,7 +290,7 @@ async fn latency_queries_weight_summaries_and_keep_retention_boundary_buckets() 
         .await
         .unwrap();
     assert_eq!(count, 1);
-    let (_, points) = latency_history(&db, "node", 24).await.unwrap();
+    let points = latency_history(&db, "node", 24, None).await.unwrap().points;
     assert_eq!(points.len(), 1);
     assert_eq!(points[0].latency_ms, 12.0);
 }
@@ -332,7 +317,10 @@ async fn latency_rollup_keeps_failures_and_respects_reassignment() {
             .await
             .unwrap();
     assert_eq!(counts, (2, 0));
-    let (_, points) = latency_history(&db, "node", 30 * 24).await.unwrap();
+    let points = latency_history(&db, "node", 30 * 24, None)
+        .await
+        .unwrap()
+        .points;
     assert_eq!(points.len(), 1);
     assert_eq!(points[0].latency_ms, -1.0);
     assert_eq!(points[0].packet_loss, 100.0);

@@ -44,6 +44,20 @@ Background batches merge completed time buckets while retaining sample weights, 
 
 Retention defaults to 30 days and is configurable from 1 to 3650 days. Older data is deleted, so increase retention to keep hourly history beyond day 30. Detail charts expose up to one year, subject to retention. Previously coarser data cannot be reconstructed at a finer resolution.
 
+Charts request a point count based on screen width. Probe details calculate min, P50, P99 and max from interval means. Jitter is the mean absolute difference between successive valid means. Longer ranges can smooth out individual spikes. Success and total counts reflect the original probes, with duplicates removed where history and live data overlap.
+
+## Dashboard and Node Management
+
+- **Returning to the dashboard** triggers a snapshot request and reconnects the live stream. While the browser has network access, the previous state remains visible for about two seconds. If observations expire and fresh data is still missing, the dashboard shows a pending state. Going offline shows it immediately. The server caches public and admin server lists separately for 500 ms and clears them on edits.
+- **Batch edit** updates up to 500 nodes at once. Set groups, tags, visibility, offline alerts, automatic updates, upload and history intervals, or assign or remove one probe task. Blank fields retain their values. If any node fails validation, the entire batch rolls back.
+- **Batch enrollment** opens a 10-minute window for 1–100 machines. The code appears only when the window opens. Run the command once per host to register its hostname and obtain a unique credential. New nodes are hidden with remote execution disabled. Closing or replacing the window, filling all slots or restarting the server invalidates the code. Use HTTPS and keep the command private. FreeBSD enrollment requires curl.
+
+## Notifications and Maintenance
+
+Pending offline, recovery and expiry alerts are grouped separately by type, up to eight nodes per message. Optional notifications cover admin sign-ins, successful automatic renewal counts and daily expiry digests. Digests replace individual expiry reminders and run once from 09:00 in the notification time zone on days with qualifying nodes.
+
+A maintenance window applies to one set of nodes. Enter the times in the browser's local time zone. New alerts and delivery retries for those nodes pause until the window ends. The admin panel shows the latest 100 delivery attempts with per-channel results and failure reasons. Records expire after 30 days and transfer during online migration. Downloadable backups exclude these records.
+
 ## Quick Start
 
 Install the server (downloads the latest release and registers a system service automatically):

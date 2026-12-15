@@ -23,7 +23,7 @@ import {
 import { api } from "../api";
 import { chartGapLimit, chartTimeLabel, insertTimelineGaps } from "../chart";
 import { demoHistory, demoLatencyHistory, demoLatencyTasks } from "../demo";
-import { averageOf } from "../latency";
+import { latencyAverages, latencyDistribution, mergeLatencySamples } from "../latency";
 import { liveLatencySamples } from "../live";
 import { appendRealtimePoint, loadChartPoints, mergeLoadHistory, type LoadChartPoint, type LoadHistoryPoint } from "../loadHistory";
 import { displayGpuDevices, formatBytes, formatCpuName, formatSpeed, formatUptime, number } from "../format";
@@ -36,7 +36,7 @@ import { ui } from "../locale";
 type ChartType = "load" | "latency";
 
 const LATENCY_COLORS = ["#2563eb", "#db2777", "#ea7b1b", "#0f766e", "#7c3aed", "#0891b2"];
-const MAX_LATENCY_HISTORY_ROWS = 4000;
+
 
 function historyPointFromServer(server: Server): HistoryPoint | null {
   if (!Number.isFinite(server.timestamp) || number(server.timestamp) <= 0) return null;
@@ -104,35 +104,9 @@ function formatNetworkAxis(value: number): string {
   return `${formatBytes(value, value >= 1024 ** 2 ? 1 : 0)}/s`;
 }
 
-function latencyBucketSeconds(hours: number, taskCount: number): number {
-  const boundedHours = Math.max(1, Math.min(24 * 365, Math.trunc(hours)));
-  const boundedTasks = Math.max(1, Math.trunc(taskCount));
-  const base = boundedHours === 1 ? 60
-    : boundedHours <= 4 ? 120
-      : boundedHours <= 24 ? 600
-        : boundedHours <= 168 ? 3600
-          : boundedHours <= 720 ? 14_400
-            : 86_400;
-  const pointsPerTask = Math.max(1, Math.floor(MAX_LATENCY_HISTORY_ROWS / boundedTasks));
-  return Math.max(base, Math.ceil(boundedHours * 3600 / pointsPerTask));
-}
-
-function mergeLatencySamples(current: LatencySample[], incoming: LatencySample[], hours: number, taskCount: number): LatencySample[] {
-  const validIncoming = incoming.filter((point) => Number.isFinite(point.timestamp) && point.timestamp > 0);
-  if (!validIncoming.length) return current.filter((point) => Number.isFinite(point.timestamp) && point.timestamp > 0);
-  const latest = Math.max(...validIncoming.map((point) => point.timestamp));
-  const cutoff = latest - hours * 3600;
-  const bucket = latencyBucketSeconds(hours, taskCount);
-  const key = (point: LatencySample) => `${point.task_id}:${Math.floor(point.timestamp / bucket)}`;
-  const next = new Map(current
-    .filter((point) => Number.isFinite(point.timestamp) && point.timestamp > 0 && point.timestamp >= cutoff)
-    .map((point) => [key(point), point]));
-  for (const point of validIncoming) {
-    if (point.timestamp < cutoff) continue;
-    const currentPoint = next.get(key(point));
-    if (!currentPoint || point.timestamp >= currentPoint.timestamp) next.set(key(point), point);
-  }
-  return Array.from(next.values()).sort((left, right) => left.timestamp - right.timestamp);
+function chartBudget() {
+  if (typeof window === "undefined") return 720;
+  return Math.min(720, Math.max(120, Math.round(window.innerWidth / 200) * 100));
 }
 
 interface LatencyChartPoint {
@@ -168,6 +142,13 @@ export function NodeDetails({ server, liveLatencyResults, status, retentionDays,
   const [latencyHours, setLatencyHours] = useState(1);
   const [chartType, setChartType] = useState<ChartType>("load");
   const [points, setPoints] = useState<LoadHistoryPoint[]>([]);
+  const [budget, setBudget] = useState(chartBudget);
+  useEffect(() => {
+    const resize = () => setBudget(chartBudget());
+    window.addEventListener("resize", resize);
+    return () => window.removeEventListener("resize", resize);
+  }, []);
+  const [bucketSeconds, setBucketSeconds] = useState<number | null>(1);
   const [latencyPoints, setLatencyPoints] = useState<LatencySample[]>([]);
   const [latencyTasks, setLatencyTasks] = useState<LatencyTestPoint[]>([]);
   const [hiddenLatencyTaskIds, setHiddenLatencyTaskIds] = useState<Set<string>>(() => new Set());
@@ -190,7 +171,7 @@ export function NodeDetails({ server, liveLatencyResults, status, retentionDays,
       return;
     }
     const controller = new AbortController();
-    api.history(server.id, requestHours, controller.signal)
+    api.history(server.id, requestHours, controller.signal, budget)
       .then((history) => {
         if (!controller.signal.aborted) setPoints((current) => loadHours === 0
           ? mergeLoadHistory(history.points, current, historyPointFromServer(latestServerRef.current))
@@ -199,7 +180,7 @@ export function NodeDetails({ server, liveLatencyResults, status, retentionDays,
       .catch((reason) => { if (!controller.signal.aborted) { setPoints([]); setLoadError(reason instanceof Error ? reason.message : ui(locale, "历史数据加载失败", "Unable to load history")); } })
       .finally(() => { if (!controller.signal.aborted) setLoadLoading(false); });
     return () => { controller.abort(); };
-  }, [server.id, loadHours, demo, locale]);
+  }, [server.id, loadHours, demo, locale, budget]);
 
   const liveTimestamp = server.timestamp;
   useEffect(() => {
@@ -222,15 +203,16 @@ export function NodeDetails({ server, liveLatencyResults, status, retentionDays,
       return;
     }
     const controller = new AbortController();
-    api.latencyHistory(server.id, latencyHours, controller.signal)
+    api.latencyHistory(server.id, latencyHours, controller.signal, budget)
       .then((latency) => { if (!controller.signal.aborted) {
         setLatencyTasks(latency.tasks);
-        setLatencyPoints(mergeLatencySamples([], latency.points, latencyHours, latency.tasks.length));
+        setBucketSeconds(latency.bucket_seconds);
+        setLatencyPoints(latency.points);
       } })
       .catch((reason) => { if (!controller.signal.aborted) { setLatencyTasks([]); setLatencyPoints([]); setLatencyError(reason instanceof Error ? reason.message : ui(locale, "延迟数据加载失败", "Unable to load latency")); } })
       .finally(() => { if (!controller.signal.aborted) setLatencyLoading(false); });
     return () => { controller.abort(); };
-  }, [server.id, latencyHours, demo, locale]);
+  }, [server.id, latencyHours, demo, locale, budget]);
 
   useEffect(() => {
     setHiddenLatencyTaskIds((current) => {
@@ -269,11 +251,21 @@ export function NodeDetails({ server, liveLatencyResults, status, retentionDays,
     return mergeLatencySamples(latencyPoints, [
       ...server.latency,
       ...liveLatencySamples(definitions, liveLatencyResults),
-    ], latencyHours, latencyTasks.length);
-  }, [demo, latencyHours, latencyPoints, latencyTasks, liveLatencyResults, server.id, server.latency]);
+    ], bucketSeconds, Date.now() / 1000 - latencyHours * 3600);
+  }, [demo, latencyHours, latencyPoints, latencyTasks, liveLatencyResults, server.id, server.latency, bucketSeconds]);
+  const statisticLabels = [
+    ui(locale, "成功 / 总数", "Valid / Total"), ui(locale, "最低", "Min"), "P50", "P99",
+    ui(locale, "最高", "Max"), ui(locale, "抖动", "Jitter"),
+  ];
   const latencySeries = useMemo(() => {
+    const byTask = new Map<string, LatencySample[]>();
+    for (const sample of currentLatencyPoints) {
+      const list = byTask.get(sample.task_id);
+      if (list) list.push(sample);
+      else byTask.set(sample.task_id, [sample]);
+    }
     return latencyTasks.map((task, index) => {
-      const samples = currentLatencyPoints.filter((point) => point.task_id === task.id);
+      const samples = byTask.get(task.id) ?? [];
       const rawPoints: LatencyChartPoint[] = samples
         .filter((sample) => Number.isFinite(sample.timestamp) && sample.timestamp > 0)
         .sort((left, right) => left.timestamp - right.timestamp)
@@ -285,8 +277,8 @@ export function NodeDetails({ server, liveLatencyResults, status, retentionDays,
         id: task.id,
         name: task.name,
         color: LATENCY_COLORS[index % LATENCY_COLORS.length],
-        latency: averageOf(samples.map((sample) => sample.latency_ms)),
-        loss: averageOf(samples.map((sample) => sample.packet_loss)),
+        ...latencyAverages(samples),
+        distribution: latencyDistribution(samples),
         points: insertLatencyGaps(rawPoints, latencyHours),
       };
     });
@@ -391,6 +383,20 @@ export function NodeDetails({ server, liveLatencyResults, status, retentionDays,
                 </button>;
               })}
             </div> : null}
+            {visibleLatencySeries.some((s) => s.distribution) && <details className="latency-distribution">
+              <summary>{ui(locale, "图表区间统计", "Chart interval statistics")} · ms</summary>
+              <div><table><thead><tr>
+                <th scope="col">{ui(locale, "任务", "Task")}</th>
+                {statisticLabels.map((label) => <th scope="col" key={label}>{label}</th>)}
+              </tr></thead><tbody>
+                {visibleLatencySeries.map(({ id, name, valid, total, distribution: stats }) => <tr key={id}>
+                  <th scope="row">{name}</th>
+                  <td data-label={statisticLabels[0]}>{valid} / {total}</td>
+                  {[stats?.min, stats?.p50, stats?.p99, stats?.max, stats?.jitter].map((n, i) =>
+                    <td key={i} data-label={statisticLabels[i + 1]}>{n?.toFixed(1) ?? "--"}</td>)}
+                </tr>)}
+              </tbody></table></div>
+            </details>}
             <div className="latency-line-chart">
               {latencyData.length ? <>
                 <ResponsiveContainer width="100%" height="100%">

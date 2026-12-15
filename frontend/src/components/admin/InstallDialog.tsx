@@ -12,7 +12,7 @@ import {
   type AgentPlatform,
 } from "./shared";
 
-const PLATFORMS: Array<{ id: AgentPlatform; label: string }> = [
+export const PLATFORMS: Array<{ id: AgentPlatform; label: string }> = [
   { id: "linux", label: "Linux" },
   { id: "windows", label: "Windows" },
   { id: "macos", label: "macOS ARM" },
@@ -21,6 +21,23 @@ const PLATFORMS: Array<{ id: AgentPlatform; label: string }> = [
 
 /** Builds the one-line install command for the selected platform. */
 export function installCommandFor(install: AgentInstallInfo, platform: AgentPlatform, origin: string) {
+  return installCommand(install, platform, origin, platform === "windows" ? powershellLiteral(install.agent_token) : shellLiteral(install.agent_token));
+}
+
+export function registrationCommand(code: string, platform: AgentPlatform, origin: string) {
+  const url = origin + "/api/agent/register";
+  const auth = "Bearer " + code;
+  const options = { agent_mirror: "", agent_remote_control: false };
+  if (platform === "windows") {
+    return `$nodeToken = Invoke-RestMethod -ErrorAction Stop -Method Post -Uri ${powershellLiteral(url)} -Headers @{ Authorization = ${powershellLiteral(auth)} } -ContentType 'text/plain' -Body $env:COMPUTERNAME\n` +
+      `if ($nodeToken -notmatch '^[0-9a-f]{64}$') { throw 'Invalid enrollment response' }\n` +
+      installCommand(options, platform, origin, "$nodeToken");
+  }
+  const request = `curl -fsS -H ${shellLiteral("Authorization: " + auth)} --data-binary "$(hostname)" ${shellLiteral(url)}`;
+  return `node_token=$(${request}) && printf '%s' "$node_token" | grep -Eq '^[0-9a-f]{64}$' && ` + installCommand(options, platform, origin, '"$node_token"');
+}
+
+function installCommand(install: Omit<AgentInstallInfo, "agent_token">, platform: AgentPlatform, origin: string, token: string) {
   const mirror = install.agent_mirror.trim().replace(/\/+$/, "");
   const shellMirror = mirror ? ` -m ${shellLiteral(mirror)}` : "";
   const powershellMirror = mirror ? ` -Mirror ${powershellLiteral(mirror)}` : "";
@@ -31,15 +48,15 @@ export function installCommandFor(install: AgentInstallInfo, platform: AgentPlat
   // would otherwise stall before the mirror is ever consulted.
   const script = (name: string) => mirroredUrl(mirror, `${AGENT_SCRIPT_BASE}/${name}`);
   if (platform === "windows") {
-    return `Invoke-WebRequest -UseBasicParsing -Uri ${powershellLiteral(script("install.ps1"))} -OutFile "$env:TEMP\\nodeflare-install.ps1"\nUnblock-File "$env:TEMP\\nodeflare-install.ps1"\n& "$env:TEMP\\nodeflare-install.ps1" -e ${powershellLiteral(origin)} -t ${powershellLiteral(install.agent_token)}${powershellMirror}${powershellPermission}`;
+    return `Invoke-WebRequest -UseBasicParsing -Uri ${powershellLiteral(script("install.ps1"))} -OutFile "$env:TEMP\\nodeflare-install.ps1"\nUnblock-File "$env:TEMP\\nodeflare-install.ps1"\n& "$env:TEMP\\nodeflare-install.ps1" -e ${powershellLiteral(origin)} -t ${token}${powershellMirror}${powershellPermission}`;
   }
   if (platform === "macos") {
-    return `curl -fsSL ${shellLiteral(script("install-macos.sh"))} | sudo sh -s -- -e ${shellLiteral(origin)} -t ${shellLiteral(install.agent_token)}${shellMirror}${shellPermission}`;
+    return `curl -fsSL ${shellLiteral(script("install-macos.sh"))} | sudo sh -s -- -e ${shellLiteral(origin)} -t ${token}${shellMirror}${shellPermission}`;
   }
   if (platform === "freebsd") {
-    return `fetch -qo - ${shellLiteral(script("install-freebsd.sh"))} | sudo sh -s -- -e ${shellLiteral(origin)} -t ${shellLiteral(install.agent_token)}${shellMirror}${shellPermission}`;
+    return `fetch -qo - ${shellLiteral(script("install-freebsd.sh"))} | sudo sh -s -- -e ${shellLiteral(origin)} -t ${token}${shellMirror}${shellPermission}`;
   }
-  return `curl -fsSL ${shellLiteral(script("agent.sh"))} | sudo sh -s -- -e ${shellLiteral(origin)} -t ${shellLiteral(install.agent_token)}${shellMirror}${shellPermission}`;
+  return `curl -fsSL ${shellLiteral(script("agent.sh"))} | sudo sh -s -- -e ${shellLiteral(origin)} -t ${token}${shellMirror}${shellPermission}`;
 }
 
 /** Modal that shows the per-platform Agent install command. */

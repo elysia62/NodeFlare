@@ -5,9 +5,10 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { createServer, type AddressInfo } from 'node:net';
-import { pbkdf2Sync } from 'node:crypto';
+import { derivePassword } from '../frontend/src/password.ts';
 import { chromium } from 'playwright';
 import { testRestoreUpload } from './database-upload-test.mts';
+import { testManagement } from './server-management-test.mts';
 import { testTrafficCalibration } from './traffic-calibration-test.mts';
 
 const root = resolve(import.meta.dirname, '..');
@@ -18,10 +19,11 @@ const port = (listener.address() as AddressInfo).port;
 await new Promise(resolve => listener.close(resolve));
 const origin = `http://127.0.0.1:${port}`;
 const config = join(directory, 'config.toml');
+const testPassword = 'ThemeSandboxTest123';
 await writeFile(config, [
   `database_url = ${JSON.stringify(`sqlite://${join(directory, 'test.db')}`)}`,
   `bind_addr = "127.0.0.1:${port}"`, 'admin_username = "theme-test"',
-  'admin_password = "ThemeSandboxTest123"',
+  `admin_password = "${testPassword}"`,
   `frontend_dir = ${JSON.stringify(join(root, 'frontend/dist'))}`,
   `admin_frontend_dir = ${JSON.stringify(join(root, 'frontend/admin-dist'))}`,
   `theme_dir = ${JSON.stringify(join(directory, 'themes'))}`,
@@ -39,7 +41,7 @@ try {
     await new Promise(resolve => setTimeout(resolve, 100));
   }
   const bootstrap = await (await fetch(`${origin}/api/bootstrap`)).json();
-  const derived = pbkdf2Sync('ThemeSandboxTest123', `nodeflare:${bootstrap.config.password_client_salt}`, 600000, 32, 'sha256').toString('hex');
+  const derived = await derivePassword(testPassword, bootstrap.config.password_client_salt, 'en');
   const login = await fetch(`${origin}/api/admin/login`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ username: 'theme-test', password_derived: derived, turnstile_token: '' }) });
   assert.equal(login.status, 200);
   const cookie = login.headers.get('set-cookie').split(';')[0];
@@ -178,6 +180,7 @@ try {
   assert.equal(await page.evaluate(() => { try { return document.cookie; } catch { return 'blocked'; } }), 'blocked');
   console.log('theme sandbox: deep links, anchors, router/bridge navigation, history, preview, modules, CSS, fetch, WebSocket, private access and admin isolation passed');
   await testTrafficCalibration(origin, context, request);
+  await testManagement(origin, context, request);
   passed = true;
 } finally {
   await browser?.close();

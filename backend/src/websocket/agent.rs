@@ -1,3 +1,4 @@
+use super::ingest::AgentIngest;
 use super::{AgentCommand, AgentConnection, DashboardEvent};
 use crate::AppState;
 use crate::db::queries::{AgentIdentity, PersistResult};
@@ -20,6 +21,7 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 const MAX_AGENT_MESSAGE_BYTES: usize = 2 * 1024 * 1024;
+const MAX_CACHED_LATENCY_RESULTS: usize = 4096;
 const MAX_TASK_RESULT_BYTES: usize = 1024 * 1024;
 /// Fields a public dashboard may receive in a live sample.
 ///
@@ -168,22 +170,24 @@ async fn run(
                 return;
             }
         }
-        let initialized = super::ingest::AgentBuffer::new(&state.db, &identity.server_id).await;
         let current_identity = crate::db::queries::agent_identity(&state.db, &token)
             .await
             .ok()
             .flatten()
             .filter(|current| current.server_id == identity.server_id);
-        let (Some(identity), Ok(buffer)) = (current_identity, initialized) else {
+        let Some(identity) = current_identity else {
             let _ = websocket_tx.send(Message::Close(None)).await;
             tracing::warn!("rejected stale Agent connection");
             return;
         };
-        let ingest = Arc::new(tokio::sync::Mutex::new(super::ingest::AgentIngest {
-            identity: identity.clone(),
-            remote_ip: remote_ip.clone(),
-            buffer,
-        }));
+        let ingest = match AgentIngest::new(&state.db, &identity, &remote_ip).await {
+            Ok(ingest) => Arc::new(tokio::sync::Mutex::new(ingest)),
+            Err(error) => {
+                let _ = websocket_tx.send(Message::Close(None)).await;
+                tracing::warn!(%error, server_id = %identity.server_id, "failed to load Agent traffic state");
+                return;
+            }
+        };
         state.agents.write().await.insert(
             identity.server_id.clone(),
             AgentConnection {
@@ -280,9 +284,9 @@ async fn run(
                     if close.is_cancelled() {
                         return Ok::<_, anyhow::Error>(());
                     }
+                    let received_at = crate::db::now();
                     let result = ingest_guard
-                        .buffer
-                        .receive(&state.db, &identity, &remote_ip, reports, persist)
+                        .receive(&state.db, reports, persist, received_at)
                         .await?;
                     send_rejections(&outbound_tx, &result.rejected);
                     if result.latest.is_some() || result.rejected.is_empty() {
@@ -290,7 +294,7 @@ async fn run(
                             .last_agent_reports
                             .write()
                             .await
-                            .insert(identity.server_id.clone(), crate::db::now());
+                            .insert(identity.server_id.clone(), received_at);
                     }
                     if let Some(acknowledgement) = result.acknowledgement {
                         send_ack(&outbound_tx, &acknowledgement);
@@ -298,43 +302,11 @@ async fn run(
                             evaluate_alerts(&state, &identity.server_id);
                         }
                     }
-                    if let Some(report) = result.latest {
-                        let should_broadcast = {
-                            let mut live = state.live_reports.write().await;
-                            if live
-                                .get(&identity.server_id)
-                                .is_none_or(|current| current.timestamp < report.timestamp)
-                            {
-                                let mut cached = report;
-                                if let Some(previous) = live.get(&identity.server_id) {
-                                    cached
-                                        .latency_results
-                                        .extend(previous.latency_results.iter().cloned());
-                                }
-                                cached.latency_results.sort_by(|left, right| {
-                                    left.task_id
-                                        .cmp(&right.task_id)
-                                        .then(right.timestamp.cmp(&left.timestamp))
-                                });
-                                cached
-                                    .latency_results
-                                    .dedup_by(|left, right| left.task_id == right.task_id);
-                                cached
-                                    .latency_results
-                                    .retain(|value| value.timestamp >= crate::db::now() - 7200);
-                                cached
-                                    .latency_results
-                                    .sort_by_key(|value| std::cmp::Reverse(value.timestamp));
-                                cached.latency_results.truncate(4096);
-                                live.insert(identity.server_id.clone(), cached);
-                                true
-                            } else {
-                                false
-                            }
-                        };
-                        if should_broadcast {
-                            broadcast_reports(&state, &identity, &result.samples);
-                        }
+                    if let Some(report) = result.latest
+                        && cache_report(&state.live_reports, &identity.server_id, report, &close)
+                            .await
+                    {
+                        broadcast_reports(&state, &identity, &result.samples);
                     }
                     // Calibration and connection replacement drain this lock before
                     // changing the snapshot. Publish the entire batch before releasing it.
@@ -344,7 +316,7 @@ async fn run(
                 .await;
                 if let Err(error) = result {
                     tracing::warn!(%error, server_id = %identity.server_id, "Agent telemetry failed");
-                    send_persistence_error(&outbound_tx, 0);
+                    send_persistence_error(&outbound_tx);
                     break;
                 }
             }
@@ -390,7 +362,7 @@ async fn handle_text(
     text: &str,
 ) {
     let Ok(_activity) = state.database_activity.write() else {
-        send_persistence_error(outbound, 0);
+        send_persistence_error(outbound);
         return;
     };
     let Ok(value) = serde_json::from_str::<serde_json::Value>(text) else {
@@ -485,6 +457,52 @@ fn evaluate_alerts(state: &Arc<AppState>, server_id: &str) {
     });
 }
 
+// The connection's ingest guard serializes updates for this node. Only the
+// pointer swap needs the global write lock, not the per-node latency merge.
+async fn cache_report(
+    reports: &tokio::sync::RwLock<crate::models::LiveReports>,
+    server_id: &str,
+    mut report: AgentReport,
+    close: &CancellationToken,
+) -> bool {
+    let previous = reports.read().await.get(server_id).cloned();
+    if let Some(previous) = &previous {
+        if previous.timestamp >= report.timestamp {
+            return false;
+        }
+        report
+            .latency_results
+            .extend(previous.latency_results.iter().cloned());
+    }
+    let cutoff = crate::db::now() - telemetry::AGENT_REPORT_MAX_AGE_SECONDS;
+    let results = &mut report.latency_results;
+    results.retain(|value| value.timestamp >= cutoff);
+    results.sort_by(|left, right| {
+        left.task_id
+            .cmp(&right.task_id)
+            .then(right.timestamp.cmp(&left.timestamp))
+    });
+    results.dedup_by(|left, right| left.task_id == right.task_id);
+    if results.len() > MAX_CACHED_LATENCY_RESULTS {
+        results.select_nth_unstable_by(MAX_CACHED_LATENCY_RESULTS, |left, right| {
+            right
+                .timestamp
+                .cmp(&left.timestamp)
+                .then(left.task_id.cmp(&right.task_id))
+        });
+        results.truncate(MAX_CACHED_LATENCY_RESULTS);
+        results.sort_unstable_by(|left, right| left.task_id.cmp(&right.task_id));
+    }
+
+    let next = Arc::new(report);
+    let mut live = reports.write().await;
+    if close.is_cancelled() {
+        return false;
+    }
+    live.insert(server_id.to_owned(), next);
+    true
+}
+
 fn send_rejections(outbound: &mpsc::Sender<AgentCommand>, timestamps: &[i64]) {
     if timestamps.is_empty() {
         return;
@@ -512,7 +530,7 @@ fn send_ack(outbound: &mpsc::Sender<AgentCommand>, result: &PersistResult) {
         serde_json::json!({
             "type": "ack",
             "ts": crate::db::now(),
-            "persisted": result.persisted,
+            "persisted": true,
             "persistenceError": false,
             "persistedThroughTs": result.persisted_through,
             "nextPersistAfterMs": result.next_persist_after_ms,
@@ -521,14 +539,14 @@ fn send_ack(outbound: &mpsc::Sender<AgentCommand>, result: &PersistResult) {
     ));
 }
 
-fn send_persistence_error(outbound: &mpsc::Sender<AgentCommand>, persisted: i64) {
+fn send_persistence_error(outbound: &mpsc::Sender<AgentCommand>) {
     let _ = outbound.try_send(AgentCommand::Text(
         serde_json::json!({
             "type": "ack",
             "ts": crate::db::now(),
             "persisted": false,
             "persistenceError": true,
-            "persistedThroughTs": persisted,
+            "persistedThroughTs": 0,
             "nextPersistAfterMs": 5000,
         })
         .to_string(),
@@ -617,6 +635,76 @@ mod tests {
     use axum::http::HeaderValue;
     use std::collections::HashSet;
 
+    #[tokio::test]
+    async fn live_cache_keeps_snapshots_stable_and_only_newest_results_per_task() {
+        let cache = tokio::sync::RwLock::new(crate::models::LiveReports::new());
+        let close = CancellationToken::new();
+        let now = crate::db::now();
+        let sample = |task: &str, timestamp| telemetry::LatencyResult {
+            task_id: task.into(),
+            timestamp,
+            latency_ms: 1.0,
+            packet_loss: 0.0,
+        };
+        let report = |timestamp, latency_results| AgentReport {
+            timestamp,
+            latency_results,
+            ..Default::default()
+        };
+        let first = report(now - 1, vec![sample("a", now - 1), sample("b", now - 5)]);
+        assert!(cache_report(&cache, "node", first, &close).await);
+        let snapshot = cache.read().await.clone();
+        let next = report(
+            now,
+            vec![
+                sample("a", now - 2),
+                sample("b", now),
+                sample("old", now - 7201),
+            ],
+        );
+        assert!(cache_report(&cache, "node", next, &close).await);
+        assert!(!cache_report(&cache, "node", report(now - 1, vec![]), &close).await);
+        assert_eq!(snapshot["node"].timestamp, now - 1);
+        assert_eq!(snapshot["node"].latency_results[1].timestamp, now - 5);
+        let current = cache.read().await["node"].clone();
+        let latest: Vec<_> = current
+            .latency_results
+            .iter()
+            .map(|value| (value.task_id.as_str(), value.timestamp))
+            .collect();
+        assert_eq!(latest, [("a", now - 1), ("b", now)]);
+        close.cancel();
+        assert!(!cache_report(&cache, "node", report(now + 1, vec![]), &close).await);
+        assert!(Arc::ptr_eq(&current, &cache.read().await["node"]));
+    }
+
+    #[tokio::test]
+    async fn live_cache_evicts_oldest_tasks_and_keeps_lookup_order() {
+        let cache = tokio::sync::RwLock::new(crate::models::LiveReports::new());
+        let now = crate::db::now();
+        let report = AgentReport {
+            timestamp: now,
+            latency_results: (0..=MAX_CACHED_LATENCY_RESULTS)
+                .map(|index| telemetry::LatencyResult {
+                    task_id: index.to_string(),
+                    timestamp: if index == 0 { now - 1 } else { now },
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        };
+        assert!(cache_report(&cache, "node", report, &CancellationToken::new()).await);
+        let live = cache.read().await;
+        let results = &live["node"].latency_results;
+        assert_eq!(results.len(), MAX_CACHED_LATENCY_RESULTS);
+        assert!(results.iter().all(|result| result.timestamp == now));
+        assert!(
+            results
+                .windows(2)
+                .all(|pair| pair[0].task_id < pair[1].task_id)
+        );
+    }
+
     #[test]
     fn rejection_notification_drops_on_backpressure_without_closing_channel() {
         let (sender, mut receiver) = mpsc::channel(1);
@@ -665,21 +753,23 @@ mod tests {
             remote_control: true,
             close: CancellationToken::new(),
             sender,
-            ingest: Arc::new(tokio::sync::Mutex::new(super::super::ingest::AgentIngest {
-                identity: AgentIdentity {
-                    server_id: "test-server".into(),
-                    hidden: false,
-                    report_interval: 60,
-                    reset_day: 1,
-                    reset_timezone: chrono_tz::UTC,
-                    rx_correction: 0,
-                    tx_correction: 0,
-                },
-                remote_ip: String::new(),
-                buffer: super::super::ingest::AgentBuffer::new(&db, "test-server")
-                    .await
-                    .unwrap(),
-            })),
+            ingest: Arc::new(tokio::sync::Mutex::new(
+                AgentIngest::new(
+                    &db,
+                    &AgentIdentity {
+                        server_id: "test-server".into(),
+                        hidden: false,
+                        report_interval: 60,
+                        reset_day: 1,
+                        reset_timezone: jiff::tz::TimeZone::UTC,
+                        rx_correction: 0,
+                        tx_correction: 0,
+                    },
+                    "",
+                )
+                .await
+                .unwrap(),
+            )),
         };
         let task = RemoteTaskInfo {
             id: uuid::Uuid::new_v4().to_string(),

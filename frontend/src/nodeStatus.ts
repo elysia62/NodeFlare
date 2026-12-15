@@ -12,6 +12,8 @@ const SNAPSHOT_MAX_AGE_MS = BOOTSTRAP_POLL_INTERVAL_MS * 2;
 export function createNodeObservation() {
   let generation = 0;
   let available = true;
+  let suspended = false;
+  let resumeUntil = 0;
   let snapshotAt: number | null = null;
   let connectedAt: number | null = null;
   const observed = new Set<string>();
@@ -19,15 +21,6 @@ export function createNodeObservation() {
   // HTTP snapshot. They never imply that a closed stream is still connected.
   const receivedAt = new Map<string, number>();
 
-  // Suspension only discards what the socket itself confirmed, because that
-  // evidence cannot outlive the connection it arrived on, and the generation bump
-  // rejects a response that was already in flight when the page hid.
-  //
-  // The HTTP snapshot is a separate channel: its freshness is bounded by
-  // SNAPSHOT_MAX_AGE_MS, not by visibility, so it is kept here and ages out on its
-  // own. That lets a short tab switch resume from the state already confirmed
-  // instead of flashing "pending" until the next poll lands, while an absence
-  // longer than the snapshot's grace period honestly falls back to pending.
   const invalidateStream = () => {
     generation += 1;
     connectedAt = null;
@@ -35,9 +28,21 @@ export function createNodeObservation() {
   };
 
   return {
+    setHidden(hidden: boolean, now = Date.now()) {
+      if (suspended === hidden) return;
+      suspended = hidden;
+      if (hidden) invalidateStream();
+      resumeUntil = hidden || !available ? 0 : now + 2_000;
+    },
+    // Allow the first refresh to finish without treating a previous frame as a new receipt.
+    keepPrevious(now: number) {
+      return available && (suspended || now < resumeUntil);
+    },
+    failSnapshot() { resumeUntil = 0; },
     setAvailable(next: boolean) {
       if (available === next) return;
       available = next;
+      resumeUntil = 0;
       invalidateStream();
     },
     setConnected(connected: boolean, now = Date.now()) {
@@ -46,7 +51,8 @@ export function createNodeObservation() {
     },
     beginSnapshot(now = Date.now()) { return { generation, startedAt: now }; },
     acceptSnapshot(request: { generation: number; startedAt: number }) {
-      if (!available || request.generation !== generation) return;
+      if (!available || suspended || request.generation !== generation) return;
+      resumeUntil = 0;
       // Use request time, not completion time: a slow response is not a fresh heartbeat.
       snapshotAt = request.startedAt;
     },

@@ -335,27 +335,100 @@ pub struct PendingAlertNotification {
     pub attempts: i64,
 }
 
+#[cfg(test)]
 pub async fn next_notification(db: &Database) -> Result<Option<PendingAlertNotification>> {
-    let row = sqlx::query(db.sql(
-        "SELECT id, title, server_name, message, attempts FROM notification_outbox AS pending \
+    Ok(due_notifications(db, &Default::default())
+        .await?
+        .into_iter()
+        .next())
+}
+
+pub async fn due_notifications(
+    db: &Database,
+    maintenance: &crate::models::MaintenanceWindow,
+) -> Result<Vec<PendingAlertNotification>> {
+    let current = now();
+    let muted = if (maintenance.start..maintenance.end).contains(&current) {
+        maintenance.server_ids.as_slice()
+    } else {
+        &[]
+    };
+    let mut statement = db
+        .sql(
+            "SELECT id, title, server_name, message, attempts FROM notification_outbox AS pending \
          WHERE next_attempt_at<=? AND NOT EXISTS ( \
            SELECT 1 FROM notification_outbox AS earlier \
-           WHERE earlier.state_key=pending.state_key AND earlier.sequence<pending.sequence) \
-         ORDER BY created_at, id LIMIT 1",
-    ))
-    .bind(now())
-    .fetch_optional(db.pool())
-    .await?;
-    row.map(|row| {
-        Ok(PendingAlertNotification {
-            id: row.try_get("id")?,
-            title: row.try_get("title")?,
-            server_name: row.try_get("server_name")?,
-            message: row.try_get("message")?,
-            attempts: row.try_get("attempts")?,
+           WHERE earlier.state_key=pending.state_key AND earlier.sequence<pending.sequence)",
+        )
+        .to_owned();
+    // Filter before LIMIT so paused retries cannot block other servers or site events.
+    if !muted.is_empty() {
+        statement.push_str(" AND NOT EXISTS (SELECT 1 FROM alert_states s WHERE s.state_key=pending.state_key AND s.server_id IN ");
+        statement.push_str(&placeholder_group(db, &mut 2, muted.len()));
+        statement.push(')');
+    }
+    statement.push_str(" ORDER BY created_at, id LIMIT 16");
+    let mut query = sqlx::query(AssertSqlSafe(statement)).bind(current);
+    for server in muted {
+        query = query.bind(server);
+    }
+    let rows = query
+        .persistent(muted.is_empty())
+        .fetch_all(db.pool())
+        .await?;
+    rows.into_iter()
+        .map(|row| {
+            Ok(PendingAlertNotification {
+                id: row.try_get("id")?,
+                title: row.try_get("title")?,
+                server_name: row.try_get("server_name")?,
+                message: row.try_get("message")?,
+                attempts: row.try_get("attempts")?,
+            })
         })
-    })
-    .transpose()
+        .collect()
+}
+
+pub async fn site_notification(
+    db: &Database,
+    title: &str,
+    name: &str,
+    message: &str,
+    day: Option<&str>,
+) -> Result<()> {
+    let mut tx = db.begin_write().await?;
+    if let Some(day) = day {
+        let result = sqlx::query(db.sql(
+            "INSERT INTO settings(key,value) VALUES('last_expiry_digest',?) \
+          ON CONFLICT(key) DO UPDATE SET value=excluded.value WHERE settings.value<>excluded.value",
+        ))
+        .bind(day)
+        .execute(&mut *tx)
+        .await?;
+        if result.rows_affected() == 0 {
+            return Ok(());
+        }
+    }
+    let timestamp = now();
+    sqlx::query(db.sql("INSERT INTO notification_outbox(id,state_key,sequence,title,server_name,message,created_at,next_attempt_at) \
+        VALUES(?,NULL,1,?,?,?,?,?)"))
+        .bind(uuid::Uuid::new_v4().to_string()).bind(title).bind(name).bind(message)
+        .bind(timestamp).bind(timestamp).execute(&mut *tx).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+pub async fn log_delivery(
+    db: &Database,
+    title: &str,
+    name: &str,
+    channel: &str,
+    failure: &str,
+) -> Result<()> {
+    sqlx::query(db.sql("INSERT INTO notification_log(id,created_at,title,server_name,channel,failure) VALUES(?,?,?,?,?,?)"))
+        .bind(uuid::Uuid::new_v4().to_string()).bind(now()).bind(title).bind(name).bind(channel)
+        .bind(failure).execute(db.pool()).await?;
+    Ok(())
 }
 
 pub async fn complete_notification(db: &Database, id: &str) -> Result<()> {

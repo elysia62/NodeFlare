@@ -2,7 +2,8 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { api, ApiError } from "../api";
 import { liveLatencySamples } from "../live";
 import {
-  averageOf,
+  latencyAverages,
+  mergeLatencySamples,
   bucketSamples,
   CARRIER_SLOTS,
   emptyBars,
@@ -37,8 +38,9 @@ interface NodeLatencyStats {
   carriers: CarrierLatencyRow[];
 }
 
-const cache = new Map<string, { at: number; signature: string; points: LatencySample[] }>();
-const requests = new Map<string, Promise<{ points: LatencySample[] }>>();
+type History = Pick<Awaited<ReturnType<typeof api.latencyHistory>>, "points" | "bucket_seconds">;
+const cache = new Map<string, { at: number; signature: string; history: History }>();
+const requests = new Map<string, Promise<History>>();
 const CACHE_TTL = 120_000;
 const REFRESH_INTERVAL = 120_000;
 const WINDOW_HOURS = 1;
@@ -47,7 +49,7 @@ function fetchHistory(id: string, signature: string) {
   const key = `${id}:${signature}`;
   let request = requests.get(key);
   if (!request) {
-    request = api.latencyHistory(id, WINDOW_HOURS).finally(() => requests.delete(key));
+    request = api.latencyHistory(id, WINDOW_HOURS, undefined, 60).finally(() => requests.delete(key));
     requests.set(key, request);
   }
   return request;
@@ -60,17 +62,6 @@ function pruneCache(now: number) {
   for (const [key, entry] of cache) {
     if (now - entry.at >= CACHE_TTL) cache.delete(key);
   }
-}
-
-function mergePoints(...sources: LatencySample[][]): LatencySample[] {
-  const points = new Map<string, LatencySample>();
-  for (const source of sources) {
-    for (const point of source) {
-      if (!Number.isFinite(point.timestamp) || point.timestamp <= 0) continue;
-      points.set(`${point.task_id}:${point.timestamp}`, point);
-    }
-  }
-  return Array.from(points.values()).sort((left, right) => left.timestamp - right.timestamp);
 }
 
 function taskRefs(points: readonly LatencySample[]): LatencyTaskRef[] {
@@ -90,10 +81,9 @@ export function useNodeLatency(
   liveResults?: LiveLatencyResult[],
   liveConnected = false,
 ): NodeLatencyStats {
-  const [fetched, setFetched] = useState<LatencySample[]>(server.latency);
+  const [fetched, setFetched] = useState<History>({ points: [], bucket_seconds: 1 });
   const [loading, setLoading] = useState(enabled);
 
-  const latencySnapshot = useRef(server.latency);
   const wasLiveConnectedRef = useRef(liveConnected);
   const needsReconnectRefreshRef = useRef(false);
   const taskSignature = JSON.stringify(server.latency.map((point) => [point.task_id, point.name, point.task_type, point.target, point.port]));
@@ -103,12 +93,8 @@ export function useNodeLatency(
   const carrierMobile = carrierSelection?.mobile ?? "";
 
   useEffect(() => {
-    latencySnapshot.current = server.latency;
-  }, [server.latency]);
-
-  useEffect(() => {
     // Reset history when the node/task list changes, not on each live sample.
-    setFetched(latencySnapshot.current);
+    setFetched({ points: [], bucket_seconds: 1 });
   }, [server.id, taskSignature]);
 
   useEffect(() => {
@@ -147,7 +133,7 @@ export function useNodeLatency(
       try {
         const hit = cache.get(server.id);
         if (!force && hit?.signature === taskSignature && Date.now() - hit.at < CACHE_TTL) {
-          setFetched(hit.points);
+          setFetched(hit.history);
           setLoading(false);
           loaded = true;
           return;
@@ -158,8 +144,8 @@ export function useNodeLatency(
         if (!stopped) {
           const now = Date.now();
           pruneCache(now);
-          cache.set(server.id, { at: now, signature: taskSignature, points: result.points });
-          setFetched(result.points);
+          cache.set(server.id, { at: now, signature: taskSignature, history: result });
+          setFetched(result);
         }
       } catch (reason) {
         if (reason instanceof ApiError && reason.status === 429) {
@@ -205,8 +191,9 @@ export function useNodeLatency(
 
   const points = useMemo(() => {
     const cutoff = Date.now() / 1000 - WINDOW_HOURS * 3600;
-    return mergePoints(fetched, server.latency, liveLatencySamples(server.latency, liveResults))
-      .filter((point) => point.timestamp >= cutoff);
+    return mergeLatencySamples(fetched.points, [
+      ...server.latency, ...liveLatencySamples(server.latency, liveResults),
+    ], fetched.bucket_seconds, cutoff);
   }, [server.latency, fetched, liveResults]);
   return useMemo<NodeLatencyStats>(() => {
     const windowSeconds = WINDOW_HOURS * 3600;
@@ -221,8 +208,7 @@ export function useNodeLatency(
     // Failed probes still carry measured loss. Do not remove an entire task
     // merely because none of its probes produced a successful latency.
     const buckets = bucketSamples(points, windowSeconds);
-    const averageLatency = averageOf(points.map((point) => point.latency_ms));
-    const averageLoss = averageOf(points.map((point) => point.packet_loss));
+    const { latency: averageLatency, loss: averageLoss } = latencyAverages(points);
 
     const carriers: CarrierLatencyRow[] = [];
     if (hasCarrierSelection) {
@@ -236,8 +222,7 @@ export function useNodeLatency(
         const task = selected.get(slot.key);
         const samples = task ? byTask.get(task.id) ?? [] : [];
         const taskBuckets = bucketSamples(samples, windowSeconds);
-        const latency = averageOf(samples.map((sample) => sample.latency_ms));
-        const loss = averageOf(samples.map((sample) => sample.packet_loss));
+        const { latency, loss } = latencyAverages(samples);
         carriers.push({
           id: slot.key,
           label: ui(locale, slot.label, slot.labelEn),

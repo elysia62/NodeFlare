@@ -8,7 +8,7 @@ pub struct AgentIdentity {
     pub hidden: bool,
     pub report_interval: i64,
     pub reset_day: i64,
-    pub reset_timezone: chrono_tz::Tz,
+    pub reset_timezone: jiff::tz::TimeZone,
     pub rx_correction: i64,
     pub tx_correction: i64,
 }
@@ -16,9 +16,22 @@ pub struct AgentIdentity {
 #[derive(Debug, Clone)]
 pub struct PersistResult {
     pub reports: Vec<AgentReport>,
-    pub persisted: bool,
     pub persisted_through: i64,
     pub next_persist_after_ms: u64,
+}
+
+impl PersistResult {
+    pub(crate) fn new(
+        identity: &AgentIdentity,
+        persisted_through: i64,
+        reports: Vec<AgentReport>,
+    ) -> Self {
+        Self {
+            reports,
+            persisted_through,
+            next_persist_after_ms: identity.report_interval.clamp(15, 3600) as u64 * 1000,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -51,12 +64,12 @@ mod totp;
 mod webhook;
 
 #[cfg(test)]
-pub use alerts::PendingAlertNotification;
+pub use alerts::next_notification;
 pub use alerts::{
-    AlertNotification, AlertObservation, complete_notification, create_alert_rule,
-    delete_alert_rule, delivered_notification_channels, evaluate_resource_rules, list_alert_rules,
-    mark_notification_delivered, next_notification, record_alert, retry_notification,
-    update_alert_rule,
+    AlertNotification, AlertObservation, PendingAlertNotification, complete_notification,
+    create_alert_rule, delete_alert_rule, delivered_notification_channels, due_notifications,
+    evaluate_resource_rules, list_alert_rules, log_delivery, mark_notification_delivered,
+    record_alert, retry_notification, site_notification, update_alert_rule,
 };
 pub use exchange::{
     ExchangeSnapshot, exchange_snapshot, mark_exchange_attempt, upsert_exchange_snapshot,
@@ -64,11 +77,7 @@ pub use exchange::{
 #[cfg(test)]
 pub use history::HISTORY_AGGREGATE_COLUMNS;
 pub use history::history;
-#[cfg(test)]
-pub use ingest::save_agent_batch;
-pub(crate) use ingest::{
-    agent_traffic_state, apply_traffic, save_agent_batch_at, valid_agent_report,
-};
+pub(crate) use ingest::{agent_traffic_state, apply_traffic, save_agent_batch};
 pub use latency::{
     create_latency_task, delete_latency_task, latency_history, latency_task_server_ids,
     list_latency_tasks, update_latency_task,
@@ -79,10 +88,13 @@ pub use remote::{
 };
 pub(crate) use rollup::HistoryCompaction;
 pub use rollup::compact_history;
+#[cfg(test)]
+pub use servers::list_servers;
 pub use servers::{
     agent_config, agent_identity, agent_install_token, all_server_ids, create_server,
-    delete_server, delete_servers, list_servers, list_servers_with_live, public_server_exists,
-    renew_expired_servers, reorder_servers, rotate_agent_token, server_name, update_server,
+    delete_server, delete_servers, list_servers_with_live, patch_servers, public_server_exists,
+    renew_expired_servers, reorder_servers, rotate_agent_token, server_name, servers_for_alerts,
+    update_server,
 };
 pub use telegram::{
     raw_telegram_settings, resolve_telegram_settings, save_telegram_settings, telegram_settings,
@@ -102,13 +114,12 @@ mod tests {
     use super::super::{Database, now};
     use super::*;
     use crate::db::SECRET_MASK;
-    use crate::models::{
-        AgentLatencyResult, AlertRuleInput, LatencyTaskInput, ServerInput, TelegramSettingsInput,
-    };
+    use crate::models::{AlertRuleInput, LatencyTaskInput, ServerInput, TelegramSettingsInput};
+    use crate::websocket::ingest::AgentIngest;
     use history::aggregate_history;
-    use ingest::AGENT_REPORT_MAX_LATENCY_RESULTS;
     use latency::latency_history_bucket_seconds;
     use maintenance::cleanup_database_with_budget;
+    use nodeflare_telemetry::{AGENT_REPORT_MAX_LATENCY_RESULTS, LatencyResult, valid_report};
     use sqlx::AssertSqlSafe;
     use std::collections::{HashMap, HashSet};
 
@@ -249,21 +260,13 @@ mod tests {
             net_tx_total: raw * 2,
             ..Default::default()
         };
-        let mut session = crate::websocket::ingest::AgentIngest {
-            identity,
-            remote_ip: String::new(),
-            buffer: crate::websocket::ingest::AgentBuffer::new(db, &id)
-                .await
-                .unwrap(),
-        };
+        let mut session = AgentIngest::new(db, &identity, "").await.unwrap();
         session
-            .buffer
-            .receive(db, &session.identity, "", vec![sample(0, 100)], true)
+            .receive(db, vec![sample(0, 100)], true, now())
             .await
             .unwrap();
         session
-            .buffer
-            .receive(db, &session.identity, "", vec![sample(1, 120)], false)
+            .receive(db, vec![sample(1, 120)], false, now())
             .await
             .unwrap();
         session.flush(db).await.unwrap();
@@ -281,16 +284,13 @@ mod tests {
             assert_eq!(server.timestamp, Some(at + 1));
         }
         let identity = agent_identity(db, &token).await.unwrap().unwrap();
-        let mut reconnected = crate::websocket::ingest::AgentBuffer::new(db, &id)
-            .await
-            .unwrap();
+        let mut reconnected = AgentIngest::new(db, &identity, "").await.unwrap();
         let result = reconnected
             .receive(
                 db,
-                &identity,
-                "",
                 vec![sample(0, 100), sample(1, 120), sample(2, 125)],
                 true,
+                now(),
             )
             .await
             .unwrap();
@@ -353,28 +353,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires NODEFLARE_TEST_POSTGRES_URL with CREATE DATABASE permission"]
     async fn postgres_traffic_calibration_is_immediate_and_survives_replay() {
-        let url = std::env::var("NODEFLARE_TEST_POSTGRES_URL").unwrap();
-        let control = crate::db::connect(&url).await.unwrap();
-        let name = format!("nodeflare_traffic_{}", uuid::Uuid::new_v4().simple());
-        sqlx::query(AssertSqlSafe(format!("CREATE DATABASE {name}")))
-            .execute(control.pool())
-            .await
-            .unwrap();
-        let mut url = reqwest::Url::parse(&url).unwrap();
-        url.set_path(&name);
-        let db = crate::db::connect(url.as_str()).await.unwrap();
-        let test_db = db.clone();
-        let result = tokio::spawn(async move {
-            assert_traffic_calibration(&test_db).await;
-        })
-        .await;
-        db.pool().close().await;
-        sqlx::query(AssertSqlSafe(format!("DROP DATABASE {name}")))
-            .execute(control.pool())
-            .await
-            .unwrap();
-        control.pool().close().await;
-        result.unwrap();
+        crate::db::with_postgres(assert_traffic_calibration).await;
     }
 
     #[tokio::test]
@@ -412,7 +391,10 @@ mod tests {
         input.reset_timezone = "America/Los_Angeles".into();
         update_server(&db, &id, &input).await.unwrap();
         let identity = agent_identity(&db, &token).await.unwrap().unwrap();
-        assert_eq!(identity.reset_timezone, chrono_tz::America::Los_Angeles);
+        assert_eq!(
+            identity.reset_timezone,
+            crate::db::iana_timezone("America/Los_Angeles").unwrap()
+        );
         let mut traffic = TrafficState::default();
         let mut report = AgentReport {
             timestamp: now(),
@@ -449,9 +431,7 @@ mod tests {
             .expect("节点应当仍然可查");
         assert_eq!(
             identity.reset_timezone,
-            crate::db::DEFAULT_NOTIFICATION_TIMEZONE
-                .parse::<chrono_tz::Tz>()
-                .unwrap()
+            crate::db::iana_timezone(crate::db::DEFAULT_NOTIFICATION_TIMEZONE).unwrap()
         );
     }
 
@@ -772,6 +752,51 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn batch_edit_updates_only_selected_fields_and_rolls_back_missing_nodes() {
+        let db = crate::db::connect("sqlite::memory:").await.unwrap();
+        assert_batch_edit(&db).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires NODEFLARE_TEST_POSTGRES_URL with CREATE DATABASE permission"]
+    async fn postgres_batch_edit_rolls_back_invalid_changes() {
+        crate::db::with_postgres(assert_batch_edit).await;
+    }
+
+    async fn assert_batch_edit(db: &Database) {
+        db.migrate().await.unwrap();
+        let (id, _) = create_server(db, &server_input(0)).await.unwrap();
+        let mut patch = crate::models::ServerPatch {
+            group_name: Some("shared".into()),
+            hidden: Some(true),
+            ..Default::default()
+        };
+        assert!(
+            !patch_servers(db, &[id.clone(), "absent".into()], &patch)
+                .await
+                .unwrap()
+        );
+        assert_ne!(
+            list_servers(db, true).await.unwrap()[0].group_name,
+            "shared"
+        );
+        patch.collect_interval = Some(60);
+        patch.report_interval = Some(15);
+        assert!(
+            !patch_servers(db, std::slice::from_ref(&id), &patch)
+                .await
+                .unwrap()
+        );
+        patch.report_interval = Some(120);
+        assert!(patch_servers(db, &[id], &patch).await.unwrap());
+        assert!(list_servers(db, false).await.unwrap().is_empty());
+        let saved = list_servers(db, true).await.unwrap().remove(0);
+        assert_eq!(saved.group_name, "shared");
+        assert_eq!(saved.collect_interval, 60);
+        assert_eq!(saved.report_interval, 120);
+    }
+
+    #[tokio::test]
     async fn minute_history_is_independent_of_the_persistence_interval() {
         for interval in [15, 300] {
             let (db, mut identity) = test_server().await;
@@ -819,7 +844,7 @@ mod tests {
             assert!(retry.reports.is_empty());
             assert_eq!(retry.persisted_through, start + 2);
         }
-        let points = history(&db, &identity.server_id, 1).await.unwrap();
+        let points = history(&db, &identity.server_id, 1, None).await.unwrap();
         assert_eq!(points.len(), 1);
         let point = &points[0];
         assert_eq!(point.sample_count, 3);
@@ -849,11 +874,9 @@ mod tests {
         save_agent_batch(&db, &identity, "initial", &reports[..1], "")
             .await
             .unwrap();
-        let mut buffer = crate::websocket::ingest::AgentBuffer::new(&db, &identity.server_id)
-            .await
-            .unwrap();
+        let mut buffer = AgentIngest::new(&db, &identity, "").await.unwrap();
         let live = buffer
-            .receive(&db, &identity, "", reports[120..].to_vec(), false)
+            .receive(&db, reports[120..].to_vec(), false, now())
             .await
             .unwrap();
         assert!(live.acknowledgement.is_none());
@@ -867,7 +890,6 @@ mod tests {
             let result = save_agent_batch(&db, &identity, &format!("batch-{index}"), batch, "")
                 .await
                 .unwrap();
-            assert!(result.persisted);
             assert_eq!(result.persisted_through, batch.last().unwrap().timestamp);
         }
         let count = sqlx::query_scalar::<_, i64>(
@@ -901,14 +923,15 @@ mod tests {
             identity.server_id.clone(),
             AgentReport {
                 timestamp: current,
-                latency_results: vec![AgentLatencyResult {
+                latency_results: vec![LatencyResult {
                     task_id: task_id.clone(),
                     timestamp: current,
                     latency_ms: 28.4,
                     packet_loss: 0.0,
                 }],
                 ..AgentReport::default()
-            },
+            }
+            .into(),
         )]);
         assert_eq!(
             list_servers_with_live(&db, true, &live).await.unwrap()[0].latency[0].latency_ms,
@@ -930,15 +953,14 @@ mod tests {
 
     #[tokio::test]
     async fn live_buffer_preserves_each_one_second_sample_for_dashboard_playback() {
-        use crate::websocket::ingest::AgentBuffer;
         let (db, identity) = test_server().await;
         let start = now() - 10;
-        let mut buffer = AgentBuffer::new(&db, &identity.server_id).await.unwrap();
+        let mut buffer = AgentIngest::new(&db, &identity, "").await.unwrap();
         let reports = (0..3)
             .map(|index| sample(start + index, 10.0 + index as f64))
             .collect::<Vec<_>>();
         let result = buffer
-            .receive(&db, &identity, "", reports.clone(), false)
+            .receive(&db, reports.clone(), false, now())
             .await
             .unwrap();
         assert_eq!(
@@ -951,49 +973,42 @@ mod tests {
         );
         assert_eq!(result.latest.unwrap().timestamp, start + 2);
         assert!(result.acknowledgement.is_none());
-        let duplicate = buffer
-            .receive(&db, &identity, "", reports, false)
-            .await
-            .unwrap();
+        let duplicate = buffer.receive(&db, reports, false, now()).await.unwrap();
         assert!(duplicate.samples.is_empty());
     }
 
     #[tokio::test]
     async fn live_buffer_commits_without_reupload_and_replays_only_unconfirmed_samples() {
-        use crate::websocket::ingest::AgentBuffer;
         let (db, identity) = test_server().await;
         let start = now() - 120;
         let first = sample(start, 10.0);
         let second = sample(start + 3, 20.0);
         let third = sample(start + 6, 30.0);
-        let mut buffer = AgentBuffer::new(&db, &identity.server_id).await.unwrap();
+        let mut buffer = AgentIngest::new(&db, &identity, "").await.unwrap();
         let initial = buffer
-            .receive(&db, &identity, "", vec![first.clone()], true)
+            .receive(&db, vec![first.clone()], true, now())
             .await
             .unwrap();
         assert_eq!(initial.acknowledgement.unwrap().persisted_through, start);
 
         let result = buffer
-            .receive(&db, &identity, "", vec![second.clone()], false)
+            .receive(&db, vec![second.clone()], false, now())
             .await
             .unwrap();
         assert!(result.acknowledgement.is_none());
         let latest = result.latest.unwrap();
-        let snapshot = HashMap::from([(identity.server_id.clone(), latest)]);
+        let snapshot = HashMap::from([(identity.server_id.clone(), latest.into())]);
         assert_eq!(
             list_servers_with_live(&db, true, &snapshot).await.unwrap()[0].cpu,
             Some(20.0)
         );
         assert_eq!(list_servers(&db, true).await.unwrap()[0].cpu, Some(10.0));
         let duplicate = buffer
-            .receive(&db, &identity, "", vec![second.clone()], false)
+            .receive(&db, vec![second.clone()], false, now())
             .await
             .unwrap();
         assert!(duplicate.latest.is_none());
-        let committed = buffer
-            .receive(&db, &identity, "", Vec::new(), true)
-            .await
-            .unwrap();
+        let committed = buffer.receive(&db, Vec::new(), true, now()).await.unwrap();
         assert_eq!(
             committed.acknowledgement.unwrap().persisted_through,
             start + 3
@@ -1001,20 +1016,20 @@ mod tests {
         assert!(committed.latest.is_none());
 
         buffer
-            .receive(&db, &identity, "", vec![third.clone()], false)
+            .receive(&db, vec![third.clone()], false, now())
             .await
             .unwrap();
         drop(buffer);
-        let mut reconnected = AgentBuffer::new(&db, &identity.server_id).await.unwrap();
+        let mut reconnected = AgentIngest::new(&db, &identity, "").await.unwrap();
         let replay = reconnected
-            .receive(&db, &identity, "", vec![first, second, third], true)
+            .receive(&db, vec![first, second, third], true, now())
             .await
             .unwrap();
         let ack = replay.acknowledgement.unwrap();
         assert_eq!(ack.persisted_through, start + 6);
         assert_eq!(ack.reports.len(), 1);
         assert_eq!(
-            history(&db, &identity.server_id, 1)
+            history(&db, &identity.server_id, 1, None)
                 .await
                 .unwrap()
                 .iter()
@@ -1029,14 +1044,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn live_buffer_validates_each_batch_at_its_own_arrival_time() {
+        let (db, identity) = test_server().await;
+        let end = now();
+        let start = end - 600;
+        let oldest = start - nodeflare_telemetry::AGENT_REPORT_MAX_AGE_SECONDS;
+        let mut buffer = AgentIngest::new(&db, &identity, "").await.unwrap();
+        let first = buffer
+            .receive(&db, vec![sample(oldest, 10.0)], false, start)
+            .await
+            .unwrap();
+        assert!(first.acknowledgement.is_none());
+        assert!(first.rejected.is_empty());
+
+        let result = buffer
+            .receive(
+                &db,
+                vec![sample(end, 20.0), sample(end + 301, 30.0)],
+                true,
+                end,
+            )
+            .await
+            .unwrap();
+        assert_eq!(result.rejected, vec![end + 301]);
+        let saved = result.acknowledgement.unwrap();
+        assert_eq!(saved.persisted_through, end);
+        assert_eq!(saved.reports.len(), 2);
+        assert_eq!(saved.reports[0].timestamp, oldest);
+        assert_eq!(
+            history(&db, &identity.server_id, 3, None)
+                .await
+                .unwrap()
+                .iter()
+                .map(|point| point.sample_count)
+                .sum::<i64>(),
+            2
+        );
+    }
+
+    #[tokio::test]
     async fn live_buffer_bounds_pending_samples_and_retains_all_latency_results() {
-        use crate::websocket::ingest::AgentBuffer;
         let (db, identity) = test_server().await;
         let start = now() - 2400;
         let reports: Vec<_> = (0..721)
             .map(|index| AgentReport {
                 timestamp: start + index * 3,
-                latency_results: vec![AgentLatencyResult {
+                latency_results: vec![LatencyResult {
                     task_id: "test-task".into(),
                     timestamp: start + index * 3,
                     latency_ms: 20.0,
@@ -1045,15 +1098,15 @@ mod tests {
                 ..AgentReport::default()
             })
             .collect();
-        let mut buffer = AgentBuffer::new(&db, &identity.server_id).await.unwrap();
+        let mut buffer = AgentIngest::new(&db, &identity, "").await.unwrap();
         let buffered = buffer
-            .receive(&db, &identity, "", reports[..719].to_vec(), false)
+            .receive(&db, reports[..719].to_vec(), false, now())
             .await
             .unwrap();
         assert!(buffered.acknowledgement.is_none());
         assert_eq!(buffered.latest.unwrap().latency_results.len(), 719);
         let bounded = buffer
-            .receive(&db, &identity, "", reports[719..].to_vec(), false)
+            .receive(&db, reports[719..].to_vec(), false, now())
             .await
             .unwrap();
         assert_eq!(
@@ -1061,16 +1114,13 @@ mod tests {
             reports[718].timestamp
         );
         assert_eq!(bounded.latest.unwrap().latency_results.len(), 2);
-        let committed = buffer
-            .receive(&db, &identity, "", Vec::new(), true)
-            .await
-            .unwrap();
+        let committed = buffer.receive(&db, Vec::new(), true, now()).await.unwrap();
         assert_eq!(
             committed.acknowledgement.unwrap().persisted_through,
             reports[720].timestamp
         );
         assert_eq!(
-            history(&db, &identity.server_id, 1)
+            history(&db, &identity.server_id, 1, None)
                 .await
                 .unwrap()
                 .iter()
@@ -1095,15 +1145,8 @@ mod tests {
         .await
         .unwrap();
         let next = sample(start + 1, 90.0);
-        let mut buffer = crate::websocket::ingest::AgentBuffer::new(&db, &identity.server_id)
-            .await
-            .unwrap();
-        assert!(
-            buffer
-                .receive(&db, &identity, "", vec![next], true)
-                .await
-                .is_err()
-        );
+        let mut buffer = AgentIngest::new(&db, &identity, "").await.unwrap();
+        assert!(buffer.receive(&db, vec![next], true, now()).await.is_err());
         let count = sqlx::query_scalar::<_, i64>(
             "SELECT CAST(SUM(sample_count) AS BIGINT) FROM metric_history",
         )
@@ -1121,10 +1164,7 @@ mod tests {
             .execute(db.pool())
             .await
             .unwrap();
-        let result = buffer
-            .receive(&db, &identity, "", Vec::new(), true)
-            .await
-            .unwrap();
+        let result = buffer.receive(&db, Vec::new(), true, now()).await.unwrap();
         assert_eq!(result.acknowledgement.unwrap().persisted_through, start + 1);
     }
 
@@ -1141,7 +1181,7 @@ mod tests {
         save_agent_batch(&db, &identity, "weighted", &reports, "")
             .await
             .unwrap();
-        let points = history(&db, &identity.server_id, 24).await.unwrap();
+        let points = history(&db, &identity.server_id, 24, None).await.unwrap();
         assert_eq!(points.len(), 1);
         assert_eq!(points[0].cpu, 70.0);
         assert_eq!(points[0].cpu_min, 10.0);
@@ -1167,7 +1207,7 @@ mod tests {
         .await
         .unwrap();
 
-        let points = history(&db, &identity.server_id, 1).await.unwrap();
+        let points = history(&db, &identity.server_id, 1, None).await.unwrap();
         assert!(points.iter().any(|point| point.cpu == 42.0));
     }
 
@@ -1270,32 +1310,32 @@ mod tests {
             timestamp: current,
             ..AgentReport::default()
         };
-        assert!(valid_agent_report(&report, current));
+        assert!(valid_report(&report, current));
 
         report.cpu = f64::NAN;
-        assert!(!valid_agent_report(&report, current));
+        assert!(!valid_report(&report, current));
         report.cpu = 10.0;
         report.cpu_model = "x".repeat(513);
-        assert!(!valid_agent_report(&report, current));
+        assert!(!valid_report(&report, current));
         report.cpu_model.clear();
-        report.latency_results = vec![AgentLatencyResult {
+        report.latency_results = vec![LatencyResult {
             task_id: "failed-probe".to_string(),
             timestamp: current,
             latency_ms: -1.0,
             packet_loss: 100.0,
         }];
-        assert!(valid_agent_report(&report, current));
+        assert!(valid_report(&report, current));
         report.latency_results[0].packet_loss = -1.0;
-        assert!(!valid_agent_report(&report, current));
+        assert!(!valid_report(&report, current));
         report.latency_results = (0..=AGENT_REPORT_MAX_LATENCY_RESULTS)
-            .map(|index| AgentLatencyResult {
+            .map(|index| LatencyResult {
                 task_id: format!("task-{index}"),
                 timestamp: current,
                 latency_ms: 10.0,
                 packet_loss: 0.0,
             })
             .collect();
-        assert!(!valid_agent_report(&report, current));
+        assert!(!valid_report(&report, current));
     }
 
     #[tokio::test]
@@ -1349,7 +1389,7 @@ mod tests {
             .map(|offset| AgentReport {
                 timestamp: start + offset,
                 cpu: offset as f64 / 10.0,
-                latency_results: vec![AgentLatencyResult {
+                latency_results: vec![LatencyResult {
                     task_id: latency_task_id.clone(),
                     timestamp: start + offset,
                     latency_ms: if offset == 100 {
@@ -1380,25 +1420,21 @@ mod tests {
         .fetch_one(db.pool())
         .await
         .unwrap();
-        assert!(result.persisted);
         assert_eq!(result.reports.len(), 600);
         assert_eq!(rows, 10);
         assert_eq!(latency_rows, 600);
 
         let persisted_at = start + 599;
-        let mut buffer = crate::websocket::ingest::AgentBuffer::new(&db, &identity.server_id)
-            .await
-            .unwrap();
+        let mut buffer = AgentIngest::new(&db, &identity, "127.0.0.1").await.unwrap();
         let skipped = buffer
             .receive(
                 &db,
-                &identity,
-                "127.0.0.1",
                 vec![AgentReport {
                     timestamp: persisted_at + 1,
                     ..AgentReport::default()
                 }],
                 false,
+                now(),
             )
             .await
             .unwrap();
@@ -1417,7 +1453,10 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(due.persisted);
+        assert_eq!(
+            due.persisted_through,
+            persisted_at + identity.report_interval
+        );
         let rows = sqlx::query_scalar::<_, i64>(
             db.sql("SELECT COUNT(*) FROM metric_history WHERE server_id=?"),
         )
@@ -1426,6 +1465,101 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(rows, 11);
+    }
+
+    #[tokio::test]
+    async fn latency_history_keeps_newest_bucket_for_every_task() {
+        let db = crate::db::connect("sqlite::memory:").await.unwrap();
+        assert_latency_window(&db).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires NODEFLARE_TEST_POSTGRES_URL with CREATE DATABASE permission"]
+    async fn postgres_latency_history_keeps_newest_bucket_for_every_task() {
+        crate::db::with_postgres(assert_latency_window).await;
+    }
+
+    async fn assert_latency_window(db: &Database) {
+        db.migrate().await.unwrap();
+        let (id, _) = create_server(db, &server_input(0)).await.unwrap();
+        // A one-hour window with partial buckets at both ends used to fill the
+        // response with the oldest 4000 points and lose every newest reading.
+        let end = now().div_euclid(90) * 90 + 45;
+        sqlx::query("WITH RECURSIVE tasks(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM tasks WHERE n<100) \
+            INSERT INTO latency_tasks(id,name,task_type,target,port,interval_seconds,created_at,updated_at) \
+            SELECT CAST(n AS TEXT),'test','tcp','example.com',443,30,1,1 FROM tasks")
+            .execute(db.pool()).await.unwrap();
+        sqlx::query(db.sql(
+            "INSERT INTO latency_task_servers(task_id,server_id,assigned_at) \
+            SELECT id,?,1 FROM latency_tasks",
+        ))
+        .bind(&id)
+        .execute(db.pool())
+        .await
+        .unwrap();
+        sqlx::query(db.sql(
+            "WITH RECURSIVE ticks(n) AS (SELECT 0 UNION ALL SELECT n+1 FROM ticks WHERE n<119) \
+            INSERT INTO latency_results(task_id,server_id,timestamp,latency_ms,packet_loss) \
+            SELECT id,?,CAST(? AS BIGINT) - n*30,CASE WHEN n=0 THEN 100 ELSE 1 END,0 \
+            FROM latency_tasks CROSS JOIN ticks",
+        ))
+        .bind(&id)
+        .bind(end)
+        .execute(db.pool())
+        .await
+        .unwrap();
+        let points = latency_history(db, &id, 1, None).await.unwrap().points;
+        assert!(points.len() <= 4000);
+        assert!(
+            points
+                .windows(2)
+                .all(|pair| pair[0].timestamp <= pair[1].timestamp)
+        );
+        let latest: HashSet<_> = points
+            .iter()
+            .filter(|p| p.latency_ms > 1.0)
+            .map(|p| &p.task_id)
+            .collect();
+        assert_eq!(latest.len(), 100);
+        let compact = latency_history(db, &id, 1, Some(30)).await.unwrap();
+        assert_eq!(compact.bucket_seconds, Some(125));
+        assert!(compact.points.len() <= 3000);
+        let last = compact.points.last().unwrap();
+        assert_eq!(last.last_timestamp, Some(end));
+        assert_eq!(last.sample_count, last.valid_count);
+        let samples = last.valid_count.unwrap() as f64;
+        assert!((last.latency_ms - (1.0 + 99.0 / samples)).abs() < 1e-6);
+
+        // With more tasks than the cap, keep one weighted point for each
+        // of the 4000 most recently measured tasks, in chronological order.
+        sqlx::query("WITH RECURSIVE tasks(n) AS (SELECT 101 UNION ALL SELECT n+1 FROM tasks WHERE n<4001) \
+            INSERT INTO latency_tasks(id,name,task_type,target,port,interval_seconds,created_at,updated_at) \
+            SELECT CAST(n AS TEXT),'extra','tcp','example.com',443,30,1,1 FROM tasks")
+            .execute(db.pool()).await.unwrap();
+        sqlx::query(db.sql(
+            "INSERT INTO latency_task_servers(task_id,server_id,assigned_at) \
+            SELECT id,?,1 FROM latency_tasks WHERE name='extra'",
+        ))
+        .bind(&id)
+        .execute(db.pool())
+        .await
+        .unwrap();
+        sqlx::query(db.sql(
+            "INSERT INTO latency_results(task_id,server_id,timestamp,latency_ms,packet_loss) \
+             SELECT id,?,CAST(? AS BIGINT) - CASE WHEN id='101' THEN 200 ELSE 100 END,5,0 \
+             FROM latency_tasks WHERE name='extra'",
+        ))
+        .bind(&id)
+        .bind(end)
+        .execute(db.pool())
+        .await
+        .unwrap();
+        let points = latency_history(db, &id, 1, None).await.unwrap().points;
+        assert_eq!(points.len(), 4000);
+        assert_eq!(points.first().unwrap().timestamp, end - 100);
+        assert_eq!(points.last().unwrap().timestamp, end);
+        assert!(points.iter().all(|p| p.task_id != "101"));
+        assert_eq!(points.iter().filter(|p| p.timestamp == end).count(), 100);
     }
 
     #[tokio::test]
@@ -1455,7 +1589,7 @@ mod tests {
             "failed-latency",
             &[AgentReport {
                 timestamp,
-                latency_results: vec![AgentLatencyResult {
+                latency_results: vec![LatencyResult {
                     task_id: task_id.clone(),
                     timestamp,
                     latency_ms: -1.0,
@@ -1468,11 +1602,16 @@ mod tests {
         .await
         .unwrap();
 
-        let (_, points) = latency_history(&db, &server_id, 1).await.unwrap();
+        let points = latency_history(&db, &server_id, 1, None)
+            .await
+            .unwrap()
+            .points;
         assert_eq!(points.len(), 1);
         assert_eq!(points[0].task_id, task_id);
         assert_eq!(points[0].latency_ms, -1.0);
         assert_eq!(points[0].packet_loss, 100.0);
+        assert_eq!(points[0].sample_count, Some(1));
+        assert_eq!(points[0].valid_count, Some(0));
     }
 
     #[tokio::test]
@@ -1512,7 +1651,11 @@ mod tests {
             .await
             .unwrap();
             assert_eq!(
-                latency_history(&db, &server_id, 1).await.unwrap().1.len(),
+                latency_history(&db, &server_id, 1, None)
+                    .await
+                    .unwrap()
+                    .points
+                    .len(),
                 1
             );
 
@@ -1534,10 +1677,10 @@ mod tests {
                     input.server_ids.clear();
                     update_latency_task(&db, &task_id, &input).await.unwrap();
                     assert!(
-                        latency_history(&db, &server_id, 1)
+                        latency_history(&db, &server_id, 1, None)
                             .await
                             .unwrap()
-                            .1
+                            .points
                             .is_empty()
                     );
                     input.server_ids.push(server_id.clone());
@@ -1545,7 +1688,10 @@ mod tests {
                 _ => unreachable!(),
             }
             update_latency_task(&db, &task_id, &input).await.unwrap();
-            let (_, points) = latency_history(&db, &server_id, 1).await.unwrap();
+            let points = latency_history(&db, &server_id, 1, None)
+                .await
+                .unwrap()
+                .points;
             assert_eq!(
                 points.len(),
                 if change == "metadata" { 1 } else { 0 },
@@ -1842,6 +1988,9 @@ mod tests {
 
     #[test]
     fn latency_history_bucket_scales_beyond_128_tasks() {
-        assert!(latency_history_bucket_seconds(1, 256) > latency_history_bucket_seconds(1, 128));
+        assert!(
+            latency_history_bucket_seconds(1, 256, 4000)
+                > latency_history_bucket_seconds(1, 128, 4000)
+        );
     }
 }

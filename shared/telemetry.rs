@@ -296,6 +296,11 @@ fn metric_float<'de, D: serde::Deserializer<'de>>(d: D) -> Result<f64, D::Error>
 }
 
 pub fn valid_report(report: &Report, current: i64) -> bool {
+    validated_report_len(report, current).is_some()
+}
+
+/// Return the encoded size so callers can enforce batch limits without encoding twice.
+pub fn validated_report_len(report: &Report, current: i64) -> Option<usize> {
     fn finite_between(value: f64, minimum: f64, maximum: f64) -> bool {
         value.is_finite() && (minimum..=maximum).contains(&value)
     }
@@ -349,7 +354,7 @@ pub fn valid_report(report: &Report, current: i64) -> bool {
         || report.gpus.len() > AGENT_REPORT_MAX_GPUS
         || report.latency_results.len() > AGENT_REPORT_MAX_LATENCY_RESULTS
     {
-        return false;
+        return None;
     }
 
     if report.disks.iter().any(|disk| {
@@ -369,7 +374,7 @@ pub fn valid_report(report: &Report, current: i64) -> bool {
                 .is_some_and(|usage| !finite_between(usage, 0.0, 100.0))
             || !valid_capacity(gpu.memory_used, gpu.memory_total)
     }) {
-        return false;
+        return None;
     }
 
     let mut latency_ids = HashSet::with_capacity(report.latency_results.len());
@@ -382,10 +387,12 @@ pub fn valid_report(report: &Report, current: i64) -> bool {
             || !finite_between(latency.latency_ms, -1.0, 86_400_000.0)
             || !finite_between(latency.packet_loss, 0.0, 100.0)
     }) {
-        return false;
+        return None;
     }
 
-    serialized_json_len(report).is_ok_and(|length| length <= AGENT_REPORT_MAX_BYTES)
+    serialized_json_len(report)
+        .ok()
+        .filter(|&length| length <= AGENT_REPORT_MAX_BYTES)
 }
 
 struct CountingWriter {

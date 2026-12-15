@@ -8,6 +8,7 @@ import { WEBHOOK_PRESETS, WEBHOOK_PREVIEW_VALUES, renderWebhookBody } from "../w
 import { AlertRuleManager } from "./AlertRuleManager";
 import { PasswordInput } from "./PasswordInput";
 import { Select } from "./admin/Select";
+import { Toggle } from "./admin/controls";
 import { trafficTimezones } from "./admin/shared";
 
 const emptySaved: SavedNotificationChannels = { telegram: null, webhooks: [] };
@@ -26,6 +27,15 @@ export function NotificationSettings({ locale, settings, servers, updateSettings
   onError: (message: string) => void;
   onNotice: (message: string) => void;
 }) {
+  const [log, setLog] = useState<Awaited<ReturnType<typeof api.notificationLog>> | null>(null);
+  const [fetchingLog, setFetchingLog] = useState(false);
+  const maintenance = settings.maintenance_window;
+  async function refreshLog() {
+    setFetchingLog(true);
+    try { setLog(await api.notificationLog()); }
+    catch (e) { onError(e instanceof Error ? e.message : ui(locale, "加载失败", "Load failed")); }
+    finally { setFetchingLog(false); }
+  }
   const [saved, setSaved] = useState<SavedNotificationChannels | null>(null);
   const [draft, setDraft] = useState(() => notificationDraft(emptySaved, false));
   const [loading, setLoading] = useState(true);
@@ -93,6 +103,10 @@ export function NotificationSettings({ locale, settings, servers, updateSettings
       const result = await api.saveSettings({
         notification_enabled: channels.length > 0,
         notification_timezone: settings.notification_timezone,
+        login_notifications: settings.login_notifications,
+        renewal_notifications: settings.renewal_notifications,
+        expiry_digest: settings.expiry_digest,
+        maintenance_window: maintenance,
         offline_alert_minutes: settings.offline_alert_minutes,
         expiry_alert_days: settings.expiry_alert_days,
         traffic_alert_percentage: settings.traffic_alert_percentage,
@@ -144,6 +158,27 @@ export function NotificationSettings({ locale, settings, servers, updateSettings
         </div>
         <p className="settings-hint">{ui(locale, "流量达到起始阈值后，每增加 5 个百分点生成一次事件，最多提醒到 100%。", "After the threshold is reached, an event is created for every additional 5 percentage points, up to 100%.")}</p>
 
+        <div className="form-grid three">
+          <Toggle label={ui(locale,"管理员登录提醒","Admin sign-in alerts")} checked={settings.login_notifications}
+            onChange={(v) => updateSettings("login_notifications", v)} />
+          <Toggle label={ui(locale,"每日到期汇总（09:00）","Daily expiry digest (09:00)")} checked={settings.expiry_digest}
+            onChange={(v) => updateSettings("expiry_digest", v)} />
+          <Toggle label={ui(locale,"自动续期提醒","Renewal notifications")} checked={settings.renewal_notifications}
+            onChange={(v) => updateSettings("renewal_notifications", v)} />
+        </div>
+        <div className="form-grid three">
+          <Select multiple label={ui(locale,"维护静默节点","Muted servers")} value={maintenance.server_ids} disabled={locked}
+            placeholder={ui(locale,"未设置","None")} options={servers.map((s) => ({value: s.id, label: s.name}))}
+            onChange={(server_ids) => updateSettings("maintenance_window", server_ids.length ? { ...maintenance, server_ids } : { start: 0, end: 0, server_ids })} />
+          {maintenance.server_ids.length > 0 && (["start", "end"] as const).map((key) => {
+            const date = new Date(maintenance[key] * 1000);
+            const value = maintenance[key] ? new Date(date.getTime() - date.getTimezoneOffset() * 60_000).toISOString().slice(0, 16) : "";
+            return <label key={key}><span>{key === "start" ? ui(locale,"开始（本地时间）","Start (local)") : ui(locale,"结束（本地时间）","End (local)")}</span>
+              <input type="datetime-local" required value={value}
+                onChange={(e) => updateSettings("maintenance_window", { ...maintenance, [key]: Date.parse(e.target.value) / 1000 || 0 })} />
+            </label>;
+          })}
+        </div>
         {channels.includes("telegram") ? <section className="notification-settings" data-channel="telegram" aria-labelledby="telegram-settings-title">
           <header className="notification-settings-header"><h3 id="telegram-settings-title">Telegram</h3><span className={`notification-state ${saved?.telegram ? "configured" : ""}`}>{saved?.telegram ? <CheckCircle2 size={13} /> : null}{saved?.telegram ? ui(locale, "已配置", "Configured") : ui(locale, "未配置", "Not configured")}</span></header>
           <div className="notification-fields">
@@ -163,6 +198,19 @@ export function NotificationSettings({ locale, settings, servers, updateSettings
       </fieldset>
       <div className="form-actions"><button className="primary-btn" disabled={locked || !ready}><Save size={15} />{ui(locale, "保存设置", "Save settings")}</button></div>
     </form>
+    <section className="admin-section notification-rules">
+      <header className="section-head"><h3>{ui(locale, "通知投递记录", "Delivery history")}</h3>
+        <button type="button" className="secondary-btn compact" disabled={fetchingLog} onClick={() => void refreshLog()}>
+          <RotateCw size={14} />{log === null ? ui(locale, "查看最近 100 条", "Latest 100") : ui(locale,"刷新","Refresh")}
+        </button>
+      </header>
+      {log && (log.length ? <div className="delivery-list"><table className="usage-table">
+        <thead><tr>{[ui(locale,"时间","Time"),ui(locale,"事件","Event"),ui(locale,"节点","Server"),ui(locale,"渠道","Channel"),ui(locale,"结果","Result")].map((title) => <th key={title}>{title}</th>)}</tr></thead>
+        <tbody>{log.map((entry, i) => <tr key={i}>
+          <td>{new Date(entry.created_at * 1000).toLocaleString()}</td><td>{entry.title}</td>
+          <td>{entry.server_name}</td><td>{entry.channel}</td><td>{entry.failure || ui(locale,"已送达","Delivered")}</td>
+        </tr>)}</tbody></table></div> : <p className="settings-hint">{ui(locale, "暂无投递记录", "No deliveries yet")}</p>)}
+    </section>
     <div className="admin-section notification-rules"><AlertRuleManager locale={locale} servers={servers} onError={onError} onNotice={onNotice} /></div>
   </>;
 }

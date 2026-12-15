@@ -1,6 +1,5 @@
 use super::Report;
-
-pub(crate) const MAX_LIVE_BATCH_BYTES: usize = nodeflare_telemetry::MAX_BATCH_BYTES;
+use nodeflare_telemetry::{MAX_BATCH_BYTES, MAX_SAMPLES, serialized_json_len};
 
 /// Collects the longest prefix of `queue` that fits one live batch, cloning only
 /// the reports that are actually selected and serializing each candidate once
@@ -8,22 +7,19 @@ pub(crate) const MAX_LIVE_BATCH_BYTES: usize = nodeflare_telemetry::MAX_BATCH_BY
 pub(crate) fn batch_from<'a>(queue: impl Iterator<Item = &'a Report>) -> Vec<Report> {
     let mut encoded_bytes = 192_usize;
     let mut batch = Vec::new();
-    for report in queue {
-        if batch.len() >= super::LIVE_QUEUE_CAPACITY {
-            break;
-        }
-        let Ok(report_bytes) = serde_json::to_vec(report) else {
+    for report in queue.take(MAX_SAMPLES) {
+        let Ok(report_bytes) = serialized_json_len(report) else {
             break;
         };
         let next_bytes = encoded_bytes
-            .saturating_add(report_bytes.len())
+            .saturating_add(report_bytes)
             .saturating_add(256);
-        if next_bytes > MAX_LIVE_BATCH_BYTES {
+        if next_bytes > MAX_BATCH_BYTES {
             break;
         }
         encoded_bytes = next_bytes;
         batch.push(report.clone());
-        if encoded_bytes >= MAX_LIVE_BATCH_BYTES {
+        if encoded_bytes >= MAX_BATCH_BYTES {
             break;
         }
     }
@@ -34,7 +30,7 @@ pub(crate) fn batch_from<'a>(queue: impl Iterator<Item = &'a Report>) -> Vec<Rep
 mod tests {
     use std::collections::VecDeque;
 
-    use super::{MAX_LIVE_BATCH_BYTES, batch_from};
+    use super::{MAX_BATCH_BYTES, MAX_SAMPLES, batch_from};
     use crate::Report;
 
     #[test]
@@ -52,7 +48,7 @@ mod tests {
             &mut None,
         )
         .unwrap();
-        assert!(payload.len() <= MAX_LIVE_BATCH_BYTES);
+        assert!(payload.len() <= MAX_BATCH_BYTES);
     }
 
     #[test]
@@ -81,7 +77,7 @@ mod tests {
                 break;
             }
             let message = crate::live_update_payload(batch.clone(), true, &mut None).unwrap();
-            assert!(message.len() <= MAX_LIVE_BATCH_BYTES);
+            assert!(message.len() <= MAX_BATCH_BYTES);
             persisted = batch.last().unwrap().timestamp;
             received.extend(batch.into_iter().map(|report| report.timestamp));
         }
@@ -96,7 +92,7 @@ mod tests {
                 ..Report::default()
             })
             .collect::<VecDeque<_>>();
-        assert!(batch_from(queue.iter()).len() <= crate::LIVE_QUEUE_CAPACITY);
+        assert!(batch_from(queue.iter()).len() <= MAX_SAMPLES);
         let reports = crate::live_batch_after(&queue, 100);
         assert_eq!(reports.first().unwrap().timestamp, 101);
         for persist in [true, false] {

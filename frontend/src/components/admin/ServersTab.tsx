@@ -1,4 +1,6 @@
-import type { DragEvent } from "react";
+import { useState, type DragEvent } from "react";
+import { RegistrationDialog } from "./RegistrationDialog";
+import { BatchEditor } from "./BatchEditor";
 import { ChevronDown, ChevronUp, Download, GripVertical, Pencil, Plus, Trash2, KeyRound } from "lucide-react";
 import { ui } from "../../locale";
 import type { AdminServer } from "../../types";
@@ -45,6 +47,8 @@ export function ServersTab({
   onToggleSelected,
   onToggleAll,
   onRemoveSelected,
+  onBatchSaved,
+  onReload,
   onMove,
   onStartDrag,
   onEndDrag,
@@ -65,6 +69,8 @@ export function ServersTab({
   onToggleSelected: (id: string) => void;
   onToggleAll: () => void;
   onRemoveSelected: () => void;
+  onBatchSaved: () => void;
+  onReload: () => void;
   onMove: (index: number, offset: number) => void;
   onStartDrag: (event: DragEvent<HTMLButtonElement>, id: string) => void;
   onEndDrag: () => void;
@@ -74,9 +80,16 @@ export function ServersTab({
   onEdit: (server: AdminServer) => void;
   onRemove: (server: AdminServer) => void;
 }) {
+  const [registering, setRegistering] = useState(false);
+  const [editingBatch, setEditingBatch] = useState(false);
   return (
     <div className="admin-section">
-      <div className="section-head"><div><h3>{ui(locale, "监控节点", "Monitored servers")}</h3><span>{ui(locale, `${servers.length} 个节点`, `${servers.length} server(s)`)}</span></div><div className="section-actions"><button className="primary-btn compact" onClick={onAdd}><Plus size={15} />{ui(locale, "添加", "Add")}</button></div></div>
+      {registering && <RegistrationDialog locale={locale} onClose={() => { setRegistering(false); onReload(); }} />}
+      {editingBatch && <BatchEditor ids={selectedIds} locale={locale} onClose={() => setEditingBatch(false)} onSaved={() => {
+        setEditingBatch(false);
+        onBatchSaved();
+      }} />}
+      <div className="section-head"><div><h3>{ui(locale, "监控节点", "Monitored servers")}</h3><span>{ui(locale, `${servers.length} 个节点`, `${servers.length} server(s)`)}</span></div><div className="section-actions"><button className="secondary-btn compact" disabled={busy} onClick={() => setRegistering(true)}><Download size={15} />{ui(locale,"批量注册","Batch enrollment")}</button>{selectedIds.length > 0 && <button className="secondary-btn compact" disabled={busy} onClick={() => setEditingBatch(true)}><Pencil size={15}/>{ui(locale, "批量编辑", "Batch edit")}</button>}<button className="primary-btn compact" onClick={onAdd}><Plus size={15} />{ui(locale, "添加", "Add")}</button></div></div>
       <div className="server-list">
         <div className="server-list-header">
           <span aria-hidden="true" />

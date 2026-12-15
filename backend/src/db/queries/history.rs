@@ -226,9 +226,15 @@ pub(crate) fn aggregate_history(reports: &[AgentReport], interval: i64) -> Vec<H
         .collect()
 }
 
-pub async fn history(db: &Database, server_id: &str, hours: i64) -> Result<Vec<HistoryPoint>> {
+pub async fn history(
+    db: &Database,
+    server_id: &str,
+    hours: i64,
+    points: Option<i64>,
+) -> Result<Vec<HistoryPoint>> {
     let hours = hours.clamp(1, 24 * 365);
-    let bucket = (hours * 3600 / 720).max(1);
+    let budget = points.unwrap_or(720).clamp(30, 720);
+    let bucket = (hours * 3600 + budget - 1) / budget;
     let since = now() - hours * 3600;
     let rows = sqlx::query(db.sql(
         "SELECT bucket_timestamp, SUM(cpu * sample_count) / SUM(sample_count) AS cpu, \

@@ -36,18 +36,14 @@ pub struct DatabaseMigrationInput {
 }
 
 pub async fn servers_get(State(state): State<Arc<AppState>>) -> Result<Response, ApiResponse> {
-    let live = state.live_reports.read().await.clone();
-    let mut servers = crate::db::queries::list_servers_with_live(&state.db, true, &live)
-        .await
-        .map_err(ApiResponse::internal)?;
-    let agents = state.agents.read().await;
-    for server in &mut servers {
-        server.remote_control = agents
-            .get(&server.id)
-            .filter(|agent| !agent.sender.is_closed())
-            .map(|agent| agent.remote_control);
+    #[derive(serde::Serialize)]
+    struct AdminServers {
+        servers: Arc<serde_json::value::RawValue>,
     }
-    Ok(Json(serde_json::json!({"servers": servers})).into_response())
+    Ok(Json(AdminServers {
+        servers: state.snapshots.get(&state, true).await?,
+    })
+    .into_response())
 }
 
 pub async fn servers_post(
@@ -76,8 +72,23 @@ pub async fn server_patch(
     // editing one node never pauses telemetry processing for other servers.
     let server_lock = state.server_lock(&id).await;
     let _server_guard = server_lock.lock().await;
-    let previous = state.agents.write().await.remove(&id);
-    if let Some(connection) = &previous {
+    flush_agent(&state, &id).await?;
+    if !crate::db::queries::update_server(&state.db, &id, &input)
+        .await
+        .map_err(ApiResponse::internal)?
+    {
+        return Err(ApiResponse::not_found("节点不存在"));
+    }
+    state.live_reports.write().await.remove(&id);
+    drop(_server_guard);
+    state.snapshots.clear().await;
+    crate::websocket::dashboard::refresh_server(&state, if input.hidden { "" } else { &id });
+    Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+async fn flush_agent(state: &AppState, id: &str) -> Result<(), ApiResponse> {
+    let previous = state.agents.write().await.remove(id);
+    if let Some(connection) = previous {
         connection.signal_close();
         connection
             .ingest
@@ -87,17 +98,95 @@ pub async fn server_patch(
             .await
             .map_err(ApiResponse::internal)?;
     }
-    if !crate::db::queries::update_server(&state.db, &id, &input)
+    Ok(())
+}
+
+pub async fn servers_patch(
+    State(state): State<Arc<AppState>>,
+    Json(mut input): Json<crate::models::ServerBatchUpdate>,
+) -> Result<Response, ApiResponse> {
+    validate_ids(&input.ids)?;
+    input.ids.sort_unstable();
+    let patch = &input.patch;
+    if patch
+        .group_name
+        .as_ref()
+        .is_some_and(|s| s.chars().count() > 40)
+        || patch.tags.as_ref().is_some_and(|s| s.chars().count() > 240)
+        || patch
+            .collect_interval
+            .is_some_and(|n| !(nodeflare_telemetry::MIN_UPLOAD_INTERVAL as i64..=60).contains(&n))
+        || patch
+            .report_interval
+            .is_some_and(|n| !(15..=3600).contains(&n))
+        || (patch.assign_task.is_some() && patch.remove_task.is_some())
+    {
+        return Err(ApiResponse::bad_request(
+            "分组、标签、上报间隔或拨测任务无效",
+        ));
+    }
+    let task = patch.assign_task.as_ref().or(patch.remove_task.as_ref());
+    if let Some(id) = task {
+        validate_id(id)?;
+    }
+    let reconnect = patch.hidden.is_some() || patch.report_interval.is_some();
+    let push = patch.auto_update.is_some() || patch.collect_interval.is_some() || task.is_some();
+    if !reconnect
+        && !push
+        && patch.group_name.is_none()
+        && patch.tags.is_none()
+        && patch.offline_notify_disabled.is_none()
+    {
+        return Err(ApiResponse::bad_request("请选择要修改的字段"));
+    }
+    // Hold each connection and its report buffer until commit. A rejected batch
+    // must leave the original stream running with its original configuration.
+    let mut guards = Vec::new();
+    let mut buffers = Vec::new();
+    if reconnect {
+        for id in &input.ids {
+            guards.push(state.server_lock(id).await.lock_owned().await);
+            let connection = state.agents.read().await.get(id).cloned();
+            if let Some(connection) = connection {
+                let mut buffer = connection.ingest.lock_owned().await;
+                buffer
+                    .flush(&state.db)
+                    .await
+                    .map_err(ApiResponse::internal)?;
+                buffers.push(buffer);
+            }
+        }
+    }
+    if !crate::db::queries::patch_servers(&state.db, &input.ids, patch)
         .await
         .map_err(ApiResponse::internal)?
     {
-        return Err(ApiResponse::not_found("节点不存在"));
+        return Err(ApiResponse::conflict(
+            "节点或拨测任务已删除，或节点的采集与写入间隔不匹配，未修改任何节点",
+        ));
     }
-    state.live_reports.write().await.remove(&id);
-    drop(_server_guard);
-    if !input.hidden {
-        crate::websocket::dashboard::refresh_server(&state, &id);
+    if reconnect {
+        let mut agents = state.agents.write().await;
+        for id in &input.ids {
+            if let Some(connection) = agents.remove(id) {
+                connection.signal_close();
+            }
+        }
+        drop(agents);
+        let mut live_reports = state.live_reports.write().await;
+        for id in &input.ids {
+            live_reports.remove(id);
+        }
     }
+    drop(buffers);
+    drop(guards);
+    if !reconnect && push {
+        for id in &input.ids {
+            state.push_agent_config(id).await;
+        }
+    }
+    state.snapshots.clear().await;
+    crate::websocket::dashboard::refresh_server(&state, "");
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
@@ -359,6 +448,26 @@ pub async fn latency_task_delete(
         state.push_agent_config(&server_id).await;
     }
     Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+pub async fn notification_log(State(state): State<Arc<AppState>>) -> Result<Response, ApiResponse> {
+    use sqlx::Row;
+    let rows = sqlx::query("SELECT created_at,title,server_name,channel,failure FROM notification_log ORDER BY created_at DESC,id DESC LIMIT 100")
+        .fetch_all(state.db.pool()).await.map_err(ApiResponse::internal)?;
+    Ok(Json(
+        rows.into_iter()
+            .map(|row| {
+                serde_json::json!({
+                    "created_at": row.get::<i64,_>("created_at"),
+                    "title": row.get::<String,_>("title"),
+                    "server_name": row.get::<String,_>("server_name"),
+                    "channel": row.get::<String,_>("channel"),
+                    "failure": row.get::<String,_>("failure"),
+                })
+            })
+            .collect::<Vec<_>>(),
+    )
+    .into_response())
 }
 
 pub async fn alert_rules_get(State(state): State<Arc<AppState>>) -> Result<Response, ApiResponse> {
@@ -1049,12 +1158,7 @@ fn validate_server(input: &ServerInput) -> Result<(), &'static str> {
     {
         return Err("采样、上报或流量重置配置无效");
     }
-    if input
-        .reset_timezone
-        .trim()
-        .parse::<chrono_tz::Tz>()
-        .is_err()
-    {
+    if crate::db::iana_timezone(input.reset_timezone.trim()).is_err() {
         return Err("流量重置时区无效，请使用 UTC、Asia/Shanghai 等 IANA 时区名称");
     }
     if input
@@ -1199,8 +1303,16 @@ async fn validate_settings(
     {
         return Err(ApiResponse::bad_request("活动主题不存在"));
     }
+    if let Some(window) = &input.maintenance_window
+        && !window.server_ids.is_empty()
+    {
+        validate_ids(&window.server_ids)?;
+        if window.start < 0 || window.end <= window.start || window.end > 253_402_300_799 {
+            return Err(ApiResponse::bad_request("维护结束时间必须晚于开始时间"));
+        }
+    }
     if input.notification_timezone.as_deref().is_some_and(|value| {
-        value.trim().is_empty() || value.trim().parse::<chrono_tz::Tz>().is_err()
+        value.trim().is_empty() || crate::db::iana_timezone(value.trim()).is_err()
     }) {
         return Err(ApiResponse::bad_request("站点设置格式无效"));
     }

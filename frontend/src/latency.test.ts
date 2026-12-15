@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { insertTimelineGaps, typicalInterval } from "./chart";
-import { BAR_COUNT, bucketSamples, selectCarrierTasks } from "./latency";
+import { BAR_COUNT, bucketSamples, latencyAverages, latencyDistribution, mergeLatencySamples, selectCarrierTasks } from "./latency";
 import type { LatencySample } from "./types";
 
 function sample(taskId: string, timestamp: number, latency = 30, loss = 0): LatencySample {
@@ -16,6 +16,23 @@ function sample(taskId: string, timestamp: number, latency = 30, loss = 0): Late
     packet_loss: loss,
   };
 }
+
+test("live results use the server's buckets and count each new sample once", () => {
+  const start = 1797337437;
+  const history = [{ ...sample("a", start, 20), last_timestamp: start + 60, sample_count: 10, valid_count: 10 }];
+  const fresh = sample("a", start + 90, 200);
+  const points = mergeLatencySamples(history, [fresh, sample("a", start + 10), fresh], 93, start);
+  expect(points).toHaveLength(1);
+  expect(points[0].timestamp).toBe(start);
+  expect(points[0].latency_ms).toBeCloseTo(400 / 11);
+  expect(points[0].sample_count).toBe(11);
+  const stats = latencyAverages([...history, fresh, sample("a", start + 200, -1, 100)]);
+  expect(stats.latency).toBeCloseTo(400 / 11);
+  expect(stats.loss).toBeCloseTo(100 / 12);
+  expect(stats.valid).toBe(11);
+  expect(latencyDistribution([...history, fresh])).toEqual({ min: 20, max: 200, jitter: 180, p50: 20, p99: 200 });
+  expect(mergeLatencySamples(history, [fresh], null, start)).toHaveLength(1);
+});
 
 describe("selectCarrierTasks", () => {
   const tasks = [
