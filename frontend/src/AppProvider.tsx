@@ -18,8 +18,11 @@ import { useFavicon, useStoredAppearance, useSystemDark } from "./hooks/useBrows
 import { resolveBackground, themeToggle } from "./theme";
 import {
   BOOTSTRAP_POLL_INTERVAL_MS,
+  canRefresh,
   createRefreshQueue,
   LIVE_CARD_REFRESH_INTERVAL_MS,
+  onPageActivity,
+  pollWhileActive,
   shouldSyncBootstrap,
 } from "./refresh";
 import { connectLive } from "./transport";
@@ -115,7 +118,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
   useFavicon(configReady ? config.logo_url : undefined);
 
   const [reload] = useState(() => createRefreshQueue(async (quiet) => {
-    if (quiet && document.hidden) return;
+    if (quiet && !canRefresh()) return;
     if (!quiet) setLoading(true);
     if (demoMode) {
       setConfig(demoViewConfig);
@@ -185,52 +188,15 @@ export function AppProvider({ children }: { children: ReactNode }) {
 
   useEffect(() => {
     if (access !== "ok" || demoMode) return;
-    let stopped = false;
-    let timer: number | undefined;
-
-    const canRefresh = () => !document.hidden && navigator.onLine !== false;
-    const clearTimer = () => {
-      if (timer !== undefined) {
-        window.clearTimeout(timer);
-        timer = undefined;
-      }
-    };
-    const schedule = () => {
-      clearTimer();
-      if (!stopped && canRefresh()) {
-        timer = window.setTimeout(run, BOOTSTRAP_POLL_INTERVAL_MS);
-      }
-    };
-    const run = async () => {
-      clearTimer();
-      if (stopped || !canRefresh()) return;
-      if (shouldSyncBootstrap(liveConnectedRef.current || isolatedTheme, Date.now() - lastSnapshotAt.current)) {
-        await reload(true);
-      }
-      schedule();
-    };
-    const refreshNow = () => {
-      clearTimer();
-      if (stopped || !canRefresh()) return;
-      void reload(true).finally(schedule);
-    };
-    const pause = () => {
-      clearTimer();
-      bootstrapRequest.current?.abort();
-    };
-    const handleVisibility = () => document.hidden ? pause() : refreshNow();
-
-    document.addEventListener("visibilitychange", handleVisibility);
-    window.addEventListener("online", refreshNow);
-    window.addEventListener("offline", pause);
-    schedule();
-    return () => {
-      stopped = true;
-      clearTimer();
-      document.removeEventListener("visibilitychange", handleVisibility);
-      window.removeEventListener("online", refreshNow);
-      window.removeEventListener("offline", pause);
-    };
+    return pollWhileActive({
+      interval: BOOTSTRAP_POLL_INTERVAL_MS,
+      onPause: () => bootstrapRequest.current?.abort(),
+      refresh: async (trigger) => {
+        if (trigger === "resume" || shouldSyncBootstrap(liveConnectedRef.current || isolatedTheme, Date.now() - lastSnapshotAt.current)) {
+          await reload(true);
+        }
+      },
+    });
   }, [access, reload, isolatedTheme]);
 
   useEffect(() => {
@@ -252,7 +218,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       nodeObservation.setAvailable(navigator.onLine !== false);
       nodeObservation.setHidden(document.hidden);
       refreshObservation();
-      if (document.hidden || navigator.onLine === false) {
+      if (!canRefresh()) {
         livePlayback.clear();
         return;
       }
@@ -260,14 +226,10 @@ export function AppProvider({ children }: { children: ReactNode }) {
       timer = window.setInterval(tick, LIVE_CARD_REFRESH_INTERVAL_MS);
     };
     sync();
-    document.addEventListener("visibilitychange", sync);
-    window.addEventListener("online", sync);
-    window.addEventListener("offline", sync);
+    const unsubscribe = onPageActivity(sync);
     return () => {
       window.clearInterval(timer);
-      document.removeEventListener("visibilitychange", sync);
-      window.removeEventListener("online", sync);
-      window.removeEventListener("offline", sync);
+      unsubscribe();
     };
   }, [access, isolatedTheme, livePlayback, nodeObservation]);
 
@@ -288,7 +250,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
         if (!connected) {
           livePlayback.clear();
         }
-        if (active && !connected && !document.hidden && navigator.onLine !== false) {
+        if (active && !connected && canRefresh()) {
           void reload(true);
         }
       },

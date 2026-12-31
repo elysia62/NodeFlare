@@ -5,12 +5,19 @@ use crate::models::AgentReport;
 #[derive(Debug, Clone)]
 pub struct AgentIdentity {
     pub server_id: String,
+    pub agent_instance: String,
     pub hidden: bool,
     pub report_interval: i64,
     pub reset_day: i64,
     pub reset_timezone: jiff::tz::TimeZone,
     pub rx_correction: i64,
     pub tx_correction: i64,
+}
+
+impl AgentIdentity {
+    pub fn accepts_instance(&self, instance: Option<&str>) -> bool {
+        self.agent_instance.is_empty() || Some(self.agent_instance.as_str()) == instance
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -44,6 +51,7 @@ pub(crate) struct TrafficState {
     raw_tx: i64,
     used_rx: i64,
     used_tx: i64,
+    baseline_pending: bool,
     // Connection-local: a rollover invalidates the identity's cached corrections.
     // Persisted connections start fresh with corrections read from the server row.
     corrections_expired: bool,
@@ -91,10 +99,10 @@ pub use rollup::compact_history;
 #[cfg(test)]
 pub use servers::list_servers;
 pub use servers::{
-    agent_config, agent_identity, agent_install_token, all_server_ids, create_server,
-    delete_server, delete_servers, list_servers_with_live, patch_servers, public_server_exists,
-    renew_expired_servers, reorder_servers, rotate_agent_token, server_name, servers_for_alerts,
-    update_server,
+    agent_config, agent_identity, agent_install_token, all_server_ids, bind_agent_instance,
+    create_server, delete_server, delete_servers, list_servers_with_live, patch_servers,
+    public_server_exists, renew_expired_servers, reorder_servers, rotate_agent_token, server_name,
+    servers_for_alerts, update_server,
 };
 pub use telegram::{
     raw_telegram_settings, resolve_telegram_settings, save_telegram_settings, telegram_settings,
@@ -331,6 +339,23 @@ mod tests {
             Some(110)
         );
         assert!(!update_server(db, "missing", &input).await.unwrap());
+        let replacement = rotate_agent_token(db, &id).await.unwrap().unwrap();
+        let identity = agent_identity(db, &replacement).await.unwrap().unwrap();
+        let mut session = AgentIngest::new(db, &identity, "").await.unwrap();
+        let baseline = session
+            .receive(db, vec![sample(3, 135), sample(4, 9_000_000)], true, now())
+            .await
+            .unwrap()
+            .latest
+            .unwrap();
+        assert_eq!((baseline.net_rx_total, baseline.net_tx_total), (110, 20));
+        let next = save_agent_batch(db, &identity, "next", &[sample(5, 9_000_005)], "")
+            .await
+            .unwrap();
+        assert_eq!(
+            (next.reports[0].net_rx_total, next.reports[0].net_tx_total),
+            (115, 30)
+        );
         if !db.is_postgres() {
             sqlx::query("CREATE TRIGGER reject_snapshot BEFORE UPDATE ON server_latest_state BEGIN SELECT RAISE(ABORT, 'snapshot failed'); END")
                 .execute(db.pool()).await.unwrap();
@@ -339,7 +364,7 @@ mod tests {
             let server = list_servers(db, true).await.unwrap().remove(0);
             assert_eq!(
                 (server.rx_correction, server.net_rx_total),
-                (100, Some(110))
+                (100, Some(115))
             );
         }
     }

@@ -12,7 +12,7 @@ import { ui } from "../locale";
 import { adminTabFromPath, adminTabPaths, canonicalAdminPath, type AdminTab } from "../adminRoutes";
 import { derivePassword } from "../password";
 import { useDatabaseActions } from "./admin/useDatabaseActions";
-import { hasActiveRemoteTasks, isRemoteTaskActive, REMOTE_TASK_POLL_INTERVAL_MS, REMOTE_TASK_POLL_TIMEOUT_MS } from "../refresh";
+import { hasActiveRemoteTasks, isRemoteTaskActive, pollWhileActive, REMOTE_TASK_POLL_INTERVAL_MS, REMOTE_TASK_POLL_TIMEOUT_MS } from "../refresh";
 import { type AdminServer, type Config, type LoginSession, type RemoteTask, type ServerInput, type Settings, type Theme, type ThemeSettingsSchema, type ThemeSettingValue, type TotpSetup, type TotpStatus } from "../types";
 import { LoginForm } from "./LoginForm";
 import { SiteLogo } from "./SiteLogo";
@@ -245,7 +245,7 @@ export function AdminPanel({
     try {
       if (editing === "new") {
         const result = await api.createServer(payload);
-        setInstall({ agent_token: result.agent_token, agent_mirror: payload.agent_mirror, agent_remote_control: payload.agent_remote_control });
+        setInstall({ name: payload.name, agent_token: result.agent_token, agent_mirror: payload.agent_mirror, agent_remote_control: payload.agent_remote_control });
       } else if (editing) {
         await api.updateServer(editing.id, payload);
       }
@@ -284,13 +284,13 @@ export function AdminPanel({
   }
 
   async function rotateAgentToken(server: AdminServer) {
-    if (!window.confirm(ui(locale, `重置“${server.name}”的 Agent 凭证后，所有旧安装命令立即失效，当前 Agent 会断开。需要在节点上执行新安装命令才能恢复上报。确认继续？`, `Reset credentials for "${server.name}"? All old installation commands will stop working and the Agent will disconnect. Run the new installation command on the node to resume reporting.`))) return;
+    if (!window.confirm(ui(locale, `重置“${server.name}”的 Agent 凭证将解除绑定、断开当前 Agent 并使所有旧安装命令失效。请只在目标服务器上执行新命令。已用流量会保留，首次上报将建立新基线。确认继续？`, `Reset credentials for "${server.name}"? This unbinds and disconnects the Agent and invalidates all old commands. Run the new command only on the intended server. Current usage is preserved and the first report sets a new traffic baseline.`))) return;
     setBusy(true); setError("");
     try {
       const proof = await sensitiveProof(ui(locale, "重置 Agent 凭证", "Reset Agent credentials"));
       if (!proof) return;
       const { agent_token } = await api.rotateAgentToken(server.id, proof);
-      setInstall({ agent_token, agent_mirror: server.agent_mirror, agent_remote_control: server.agent_remote_control });
+      setInstall({ name: server.name, agent_token, agent_mirror: server.agent_mirror, agent_remote_control: server.agent_remote_control });
       await load();
     } catch (reason) { setError(reason instanceof Error ? reason.message : ui(locale, "重置失败", "Reset failed")); }
     finally { setBusy(false); }
@@ -301,7 +301,7 @@ export function AdminPanel({
     setError("");
     try {
       const { agent_token } = await api.createAgentInstallToken(server.id);
-      setInstall({ agent_token, agent_mirror: server.agent_mirror, agent_remote_control: server.agent_remote_control });
+      setInstall({ name: server.name, agent_token, agent_mirror: server.agent_mirror, agent_remote_control: server.agent_remote_control });
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : ui(locale, "生成 Agent 安装命令失败", "Failed to generate the Agent install command"));
     } finally {
@@ -511,7 +511,9 @@ export function AdminPanel({
   }
 
   async function revokeLoginSession(session: LoginSession) {
-    if (session.current || !window.confirm(ui(locale, `确认让“${describeLoginDevice(session.user_agent, locale)}”下线？`, `Sign out "${describeLoginDevice(session.user_agent, locale)}"?`))) return;
+    if (session.current) return;
+    const device = describeLoginDevice(session.user_agent, locale);
+    if (!window.confirm(ui(locale, `确认让“${device}”下线？`, `Sign out "${device}"?`))) return;
     setRevokingSessionId(session.id); setError(""); setNotice("");
     try {
       await api.revokeLoginSession(session.id);
@@ -696,60 +698,17 @@ export function AdminPanel({
       setRemotePollingUntil(0);
       return;
     }
-    let stopped = false;
-    let running = false;
-    let timer: number | undefined;
     const timeout = window.setTimeout(() => setRemotePollingUntil(0), remotePollingUntil - Date.now());
-
-    const canPoll = () => !document.hidden && navigator.onLine !== false;
-    const clearTimer = () => {
-      if (timer !== undefined) {
-        window.clearTimeout(timer);
-        timer = undefined;
-      }
-    };
-    const schedule = () => {
-      clearTimer();
-      if (!stopped && canPoll()) {
-        timer = window.setTimeout(run, REMOTE_TASK_POLL_INTERVAL_MS);
-      }
-    };
-    const run = async () => {
-      clearTimer();
-      if (stopped || running || !canPoll()) return;
-      if (Date.now() >= remotePollingUntil) {
-        setRemotePollingUntil(0);
-        return;
-      }
-      running = true;
-      try {
-        await refreshRemoteTasks(true);
-      } finally {
-        running = false;
-        schedule();
-      }
-    };
-    const resume = () => {
-      clearTimer();
-      if (!stopped && canPoll()) void run();
-    };
-    const pause = () => clearTimer();
-    const handleVisibility = () => {
-      if (document.hidden) pause();
-      else resume();
-    };
-
-    document.addEventListener("visibilitychange", handleVisibility);
-    window.addEventListener("online", resume);
-    window.addEventListener("offline", pause);
-    schedule();
+    const stop = pollWhileActive({
+      interval: REMOTE_TASK_POLL_INTERVAL_MS,
+      refresh: async () => {
+        if (Date.now() >= remotePollingUntil) setRemotePollingUntil(0);
+        else await refreshRemoteTasks(true);
+      },
+    });
     return () => {
-      stopped = true;
-      clearTimer();
+      stop();
       window.clearTimeout(timeout);
-      document.removeEventListener("visibilitychange", handleVisibility);
-      window.removeEventListener("online", resume);
-      window.removeEventListener("offline", pause);
     };
   }, [authenticated, refreshRemoteTasks, remoteTasksActive, remotePollingUntil, tab]);
 

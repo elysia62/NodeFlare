@@ -2,7 +2,7 @@ import { useState, type DragEvent } from "react";
 import { RegistrationDialog } from "./RegistrationDialog";
 import { BatchEditor } from "./BatchEditor";
 import { ChevronDown, ChevronUp, Download, GripVertical, Pencil, Plus, Trash2, KeyRound } from "lucide-react";
-import { ui } from "../../locale";
+import { ui, type UiLocale } from "../../locale";
 import type { AdminServer } from "../../types";
 import { Checkbox } from "../Checkbox";
 import { Flag } from "../Flag";
@@ -12,7 +12,7 @@ import { formatDate } from "./shared";
 function ServerIpAddresses({ server, onCopy, locale }: {
   server: AdminServer;
   onCopy: (ip: string) => void;
-  locale: string;
+  locale: UiLocale;
 }) {
   const entries = [
     { family: "v4" as const, ip: server.ip_v4 || "" },
@@ -58,7 +58,7 @@ export function ServersTab({
   onEdit,
   onRemove,
 }: {
-  locale: string;
+  locale: UiLocale;
   servers: AdminServer[];
   busy: boolean;
   selectedIds: string[];

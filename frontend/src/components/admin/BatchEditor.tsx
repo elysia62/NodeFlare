@@ -1,14 +1,14 @@
 import { Save } from "lucide-react";
 import { useEffect, useState } from "react";
 import { api } from "../../api";
-import { ui } from "../../locale";
+import { ui, type UiLocale } from "../../locale";
 import type { LatencyTask, ServerPatch } from "../../types";
 import { useDialog } from "../useDialog";
 import { Select } from "./Select";
 
 export function BatchEditor({ ids, locale, onClose, onSaved }: {
   ids: string[];
-  locale: string;
+  locale: UiLocale;
   onClose: () => void;
   onSaved: () => void;
 }) {

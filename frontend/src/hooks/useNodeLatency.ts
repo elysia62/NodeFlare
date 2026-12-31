@@ -1,7 +1,9 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { api, ApiError } from "../api";
 import { liveLatencySamples } from "../live";
+import { pollWhileActive } from "../refresh";
 import {
+  groupLatencyByTask,
   latencyAverages,
   mergeLatencySamples,
   bucketSamples,
@@ -12,29 +14,25 @@ import {
   selectCarrierTasks,
   type CarrierSlotKey,
   type LatencyBar,
-  type LatencyTaskRef,
 } from "../latency";
 import { ui, type UiLocale } from "../locale";
 import type { LatencySample, LiveLatencyResult, Server } from "../types";
 
-export type { LatencyBar } from "../latency";
-
-export interface CarrierLatencyRow {
-  id: string;
-  label: string;
-  name: string;
-  color: string;
+interface LatencyStats {
   latencyDisplay: string;
   lossDisplay: string;
   latencyBars: LatencyBar[];
   lossBars: LatencyBar[];
 }
 
-interface NodeLatencyStats {
-  latencyDisplay: string;
-  lossDisplay: string;
-  latencyBars: LatencyBar[];
-  lossBars: LatencyBar[];
+export interface CarrierLatencyRow extends LatencyStats {
+  id: string;
+  label: string;
+  name: string;
+  color: string;
+}
+
+interface NodeLatencyStats extends LatencyStats {
   carriers: CarrierLatencyRow[];
 }
 
@@ -62,15 +60,6 @@ function pruneCache(now: number) {
   for (const [key, entry] of cache) {
     if (now - entry.at >= CACHE_TTL) cache.delete(key);
   }
-}
-
-function taskRefs(points: readonly LatencySample[]): LatencyTaskRef[] {
-  const tasks = new Map<string, LatencyTaskRef>();
-  for (const point of points) {
-    if (!point.task_id || tasks.has(point.task_id)) continue;
-    tasks.set(point.task_id, { id: point.task_id, name: point.name ?? "" });
-  }
-  return Array.from(tasks.values());
 }
 
 export function useNodeLatency(
@@ -105,32 +94,19 @@ export function useNodeLatency(
     }
     if (!enabled) { setLoading(false); return; }
     let stopped = false;
-    let running = false;
     let loaded = false;
     let retryAt = 0;
-    let timer: number | undefined;
-
-    const canRefresh = () => !document.hidden && navigator.onLine !== false;
-    const clearTimer = () => {
-      if (timer !== undefined) {
-        window.clearTimeout(timer);
-        timer = undefined;
-      }
-    };
-    const schedule = () => {
-      clearTimer();
-      if (!stopped && canRefresh() && (!liveConnected || !loaded)) {
-        const delay = retryAt ? Math.max(0, retryAt - Date.now()) : REFRESH_INTERVAL;
-        timer = window.setTimeout(() => void load(true), Math.min(delay, 2_147_483_647));
-      }
-    };
-    const load = async (force: boolean) => {
-      clearTimer();
-      if (stopped || running || !canRefresh()) return;
-      if (retryAt > Date.now()) { schedule(); return; }
-      retryAt = 0;
-      running = true;
-      try {
+    const stop = pollWhileActive({
+      immediate: true,
+      interval: () => {
+        if (liveConnected && loaded) return null;
+        return retryAt ? Math.min(Math.max(0, retryAt - Date.now()), 2_147_483_647) : REFRESH_INTERVAL;
+      },
+      refresh: async (trigger) => {
+        if (retryAt > Date.now()) return;
+        const force = trigger === "timer" || !!retryAt || (liveConnected && needsReconnectRefreshRef.current);
+        if (liveConnected) needsReconnectRefreshRef.current = false;
+        retryAt = 0;
         const hit = cache.get(server.id);
         if (!force && hit?.signature === taskSignature && Date.now() - hit.at < CACHE_TTL) {
           setFetched(hit.history);
@@ -139,53 +115,27 @@ export function useNodeLatency(
           return;
         }
         if (!hit) setLoading(true);
-        const result = await fetchHistory(server.id, taskSignature);
-        loaded = true;
-        if (!stopped) {
+        try {
+          const history = await fetchHistory(server.id, taskSignature);
+          if (stopped) return;
           const now = Date.now();
           pruneCache(now);
-          cache.set(server.id, { at: now, signature: taskSignature, history: result });
-          setFetched(result);
-        }
-      } catch (reason) {
-        if (reason instanceof ApiError && reason.status === 429) {
+          cache.set(server.id, { at: now, signature: taskSignature, history });
+          setFetched(history);
+          loaded = true;
+        } catch (reason) {
           loaded = false;
-          retryAt = Date.now() + (reason.retryAfterMs ?? 1_000) + Math.floor(Math.random() * 250);
+          if (reason instanceof ApiError && reason.status === 429) {
+            retryAt = Date.now() + (reason.retryAfterMs ?? 1_000) + Math.floor(Math.random() * 250);
+          }
+        } finally {
+          if (!stopped) setLoading(false);
         }
-      } finally {
-        running = false;
-        if (!stopped) setLoading(false);
-        schedule();
-      }
-    };
-    const resume = () => {
-      clearTimer();
-      if (!stopped && canRefresh() && !running) {
-        const force = liveConnected && needsReconnectRefreshRef.current;
-        if (force) needsReconnectRefreshRef.current = false;
-        void load(force);
-      }
-    };
-    const pause = () => clearTimer();
-    const handleVisibility = () => {
-      if (document.hidden) pause();
-      else resume();
-    };
-
-    document.addEventListener("visibilitychange", handleVisibility);
-    window.addEventListener("online", resume);
-    window.addEventListener("offline", pause);
-    if (canRefresh()) {
-      const force = liveConnected && needsReconnectRefreshRef.current;
-      if (force) needsReconnectRefreshRef.current = false;
-      void load(force);
-    }
+      },
+    });
     return () => {
       stopped = true;
-      clearTimer();
-      document.removeEventListener("visibilitychange", handleVisibility);
-      window.removeEventListener("online", resume);
-      window.removeEventListener("offline", pause);
+      stop();
     };
   }, [enabled, liveConnected, server.id, taskSignature]);
 
@@ -199,20 +149,21 @@ export function useNodeLatency(
     const windowSeconds = WINDOW_HOURS * 3600;
     const placeholder = loading ? ui(locale, "加载中", "Loading") : ui(locale, "无采样数据", "No samples");
 
-    const byTask = new Map<string, LatencySample[]>();
-    for (const point of points) {
-      const samples = byTask.get(point.task_id) ?? [];
-      samples.push(point);
-      byTask.set(point.task_id, samples);
+    function summarize(samples: LatencySample[], key: string, missing = "-"): LatencyStats {
+      const buckets = bucketSamples(samples, windowSeconds);
+      const { latency, loss } = latencyAverages(samples);
+      return {
+        latencyDisplay: latency === null ? missing : `${Math.round(latency)} ms`,
+        lossDisplay: loss === null ? missing : `${loss.toFixed(1)}%`,
+        latencyBars: buckets.length ? latencyBars(buckets, key, locale) : emptyBars(placeholder),
+        lossBars: buckets.length ? lossBars(buckets, key, locale) : emptyBars(placeholder),
+      };
     }
-    // Failed probes still carry measured loss. Do not remove an entire task
-    // merely because none of its probes produced a successful latency.
-    const buckets = bucketSamples(points, windowSeconds);
-    const { latency: averageLatency, loss: averageLoss } = latencyAverages(points);
 
     const carriers: CarrierLatencyRow[] = [];
     if (hasCarrierSelection) {
-      const available = taskRefs(points);
+      const byTask = groupLatencyByTask(points);
+      const available = Array.from(byTask, ([id, samples]) => ({ id, name: samples[0].name }));
       const selected = selectCarrierTasks(available, {
         telecom: carrierTelecom,
         unicom: carrierUnicom,
@@ -221,27 +172,14 @@ export function useNodeLatency(
       for (const slot of CARRIER_SLOTS) {
         const task = selected.get(slot.key);
         const samples = task ? byTask.get(task.id) ?? [] : [];
-        const taskBuckets = bucketSamples(samples, windowSeconds);
-        const { latency, loss } = latencyAverages(samples);
+        const label = ui(locale, slot.label, slot.labelEn);
         carriers.push({
-          id: slot.key,
-          label: ui(locale, slot.label, slot.labelEn),
-          name: task?.name || ui(locale, slot.label, slot.labelEn),
-          color: slot.color,
-          latencyDisplay: latency === null ? "-" : `${Math.round(latency)} ms`,
-          lossDisplay: loss === null ? "-" : `${loss.toFixed(1)}%`,
-          latencyBars: taskBuckets.length ? latencyBars(taskBuckets, task?.id ?? slot.key, locale) : emptyBars(placeholder),
-          lossBars: taskBuckets.length ? lossBars(taskBuckets, task?.id ?? slot.key, locale) : emptyBars(placeholder),
+          id: slot.key, label, name: task?.name || label, color: slot.color,
+          ...summarize(samples, task?.id ?? slot.key),
         });
       }
     }
 
-    return {
-      latencyDisplay: averageLatency === null ? (loading ? placeholder : "-") : `${Math.round(averageLatency)} ms`,
-      lossDisplay: averageLoss === null ? (loading ? placeholder : "-") : `${averageLoss.toFixed(1)}%`,
-      latencyBars: buckets.length ? latencyBars(buckets, "all", locale) : emptyBars(placeholder),
-      lossBars: buckets.length ? lossBars(buckets, "all", locale) : emptyBars(placeholder),
-      carriers,
-    };
+    return { ...summarize(points, "all", loading ? placeholder : "-"), carriers };
   }, [carrierMobile, carrierTelecom, carrierUnicom, hasCarrierSelection, loading, locale, points]);
 }

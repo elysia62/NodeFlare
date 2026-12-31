@@ -1,14 +1,14 @@
 import { useCallback, useState, type Dispatch, type SetStateAction } from "react";
 import { api, type SensitiveProof } from "../../api";
 import { formatBytes } from "../../format";
-import { ui } from "../../locale";
+import { ui, type UiLocale } from "../../locale";
 import type { DatabaseMigrationResult, DatabaseStats, ExchangeRates } from "../../types";
-import { waitForDatabaseSwitch } from "./shared";
+import { databaseNames, migrationTarget, waitForDatabaseSwitch } from "./shared";
 
 type Feedback = Dispatch<SetStateAction<string>>;
 
 export function useDatabaseActions({ locale, setBusy, setError, setNotice, sensitiveProof }: {
-  locale: string;
+  locale: UiLocale;
   setBusy: Dispatch<SetStateAction<boolean>>;
   setError: Feedback;
   setNotice: Feedback;
@@ -54,8 +54,9 @@ export function useDatabaseActions({ locale, setBusy, setError, setNotice, sensi
   async function migrateDatabase() {
     const databaseUrl = databaseMigrationUrl.trim();
     if (!databaseUrl) return;
-    const source = database?.kind === "postgresql" ? "PostgreSQL" : "SQLite";
-    const target = database?.kind === "postgresql" ? "SQLite" : "PostgreSQL";
+    const kind = database?.kind ?? "sqlite";
+    const source = databaseNames[kind];
+    const target = databaseNames[migrationTarget(kind)];
     if (!window.confirm(ui(locale, `将 ${source} 迁移到 ${target}？目标库中已有的 NodeFlare 数据会被覆盖，完成后业务写入将暂停，直至重启服务。`, `Migrate from ${source} to ${target}? Existing NodeFlare data in the target database will be overwritten, and writes will pause until the service restarts.`))) return;
     setBusy(true); setError(""); setNotice("");
     try {
@@ -65,19 +66,17 @@ export function useDatabaseActions({ locale, setBusy, setError, setNotice, sensi
       setDatabaseMigrationUrl("");
       setDatabaseMigrationResult(result);
       setDatabase((current) => current ? { ...current, restart_required: result.restart_required } : current);
-      const targetName = result.target_kind === "postgresql" ? "PostgreSQL" : "SQLite";
-      setNotice(ui(locale, `数据库已迁移到 ${targetName}，共 ${result.migrated_rows.toLocaleString(locale || undefined)} 行（${formatBytes(result.size_bytes)}），业务写入已暂停，请重启服务`, `Migrated to ${targetName}: ${result.migrated_rows.toLocaleString(locale || undefined)} rows (${formatBytes(result.size_bytes)}). Writes are paused; restart the service`));
+      const targetName = databaseNames[result.target_kind];
+      const rows = result.migrated_rows.toLocaleString(locale);
+      const size = formatBytes(result.size_bytes);
+      setNotice(ui(locale, `数据库已迁移到 ${targetName}，共 ${rows} 行（${size}），业务写入已暂停，请重启服务`, `Migrated to ${targetName}: ${rows} rows (${size}). Writes are paused; restart the service`));
     } catch (reason) { setError(reason instanceof Error ? reason.message : ui(locale, "数据库迁移失败", "Database migration failed")); }
     finally { setBusy(false); }
   }
 
   async function restartAfterDatabaseMigration() {
     if (!database?.restart_required || !window.confirm(ui(locale, "立即重启 NodeFlare 并切换到新数据库？管理界面和 Agent 会短暂断开。", "Restart NodeFlare now and switch to the new database? The admin UI and agents will disconnect briefly."))) return;
-    const targetKind = databaseMigrationResult?.target_kind === "postgresql"
-      ? "postgresql"
-      : databaseMigrationResult?.target_kind === "sqlite"
-        ? "sqlite"
-        : database.kind === "postgresql" ? "sqlite" : "postgresql";
+    const targetKind = databaseMigrationResult?.target_kind ?? migrationTarget(database.kind);
     setBusy(true); setRestarting(true); setError(""); setNotice(ui(locale, "NodeFlare 正在重启", "NodeFlare is restarting"));
     try {
       await api.restartAfterDatabaseMigration();
@@ -131,7 +130,8 @@ export function useDatabaseActions({ locale, setBusy, setError, setNotice, sensi
       const proof = await sensitiveProof(ui(locale, "恢复备份", "Restore backup"));
       if (!proof) return;
       const result = await api.restoreDatabaseBackup(file, proof);
-      window.alert(ui(locale, `数据库已恢复 ${result.restored_rows.toLocaleString(locale || undefined)} 行，请使用备份中的管理员账号重新登录。`, `Restored ${result.restored_rows.toLocaleString(locale || undefined)} rows. Sign in again with the admin account from the backup.`));
+      const rows = result.restored_rows.toLocaleString(locale);
+      window.alert(ui(locale, `数据库已恢复 ${rows} 行，请使用备份中的管理员账号重新登录。`, `Restored ${rows} rows. Sign in again with the admin account from the backup.`));
       window.location.reload();
     } catch (reason) { setError(reason instanceof Error ? reason.message : ui(locale, "恢复数据库备份失败", "Failed to restore the database backup")); }
     finally { setBusy(false); }

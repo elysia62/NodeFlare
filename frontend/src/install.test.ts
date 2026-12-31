@@ -3,28 +3,13 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
 import { spawnSync } from "node:child_process";
+import { powershellFunctions, shellFunctions } from "./test/installerFunctions";
 
 const installer = readFileSync(new URL("../../install.sh", import.meta.url), "utf8");
 const windowsInstaller = readFileSync(new URL("../../install.ps1", import.meta.url), "utf8");
 const agentInstaller = readFileSync(new URL("../../agent/agent.sh", import.meta.url), "utf8");
 
-function shellFunctions(...names: string[]) {
-  return names.map((name) => {
-    const match = installer.match(new RegExp(`^${name}\\(\\) \\{[\\s\\S]*?^\\}`, "m"));
-    if (!match) throw new Error(`Missing installer function: ${name}`);
-    return match[0];
-  }).join("\n");
-}
-
-function agentShellFunctions(...names: string[]) {
-  return names.map((name) => {
-    const match = agentInstaller.match(new RegExp(`^${name}\\(\\) \\{[\\s\\S]*?^\\}`, "m"));
-    if (!match) throw new Error(`Missing agent installer function: ${name}`);
-    return match[0];
-  }).join("\n");
-}
-
-const startFunction = shellFunctions("check_server_process", "wait_server_ready", "start_server");
+const startFunction = shellFunctions(installer, "check_server_process", "wait_server_ready", "start_server");
 
 describe("server uninstall ownership", () => {
   for (const [platform, purge] of [["linux", true], ["linux", false], ["macos", true], ["freebsd", true]] as const) {
@@ -40,7 +25,7 @@ describe("server uninstall ownership", () => {
         writeFileSync(join(directory, "install", "nodeflare"), "server-binary");
         const result = spawnSync("sh", ["-c", `
           set -eu
-          ${shellFunctions("log", "uninstall_server")}
+          ${shellFunctions(installer, "log", "uninstall_server")}
           config_dir=$TEST_DIRECTORY/config
           install_dir=$TEST_DIRECTORY/install
           share_dir=$install_dir/share
@@ -271,11 +256,7 @@ describe("launchd installer startup verification", () => {
 
 describe("Windows installer startup verification", () => {
   const powershell = Bun.which("pwsh");
-  const functions = ["Get-ServerProcessId", "Test-ServerReady", "Wait-Server"].map((name) => {
-    const match = windowsInstaller.match(new RegExp(`^function ${name} \\{[\\s\\S]*?^\\}`, "m"));
-    if (!match) throw new Error(`Missing Windows installer function: ${name}`);
-    return match[0];
-  }).join("\n").replace("[Diagnostics.Stopwatch]::StartNew()", "([pscustomobject]@{ Elapsed = [pscustomobject]@{ TotalSeconds = 0 } })");
+  const functions = powershellFunctions(windowsInstaller, "Get-ServerProcessId", "Test-ServerReady", "Wait-Server").replace("[Diagnostics.Stopwatch]::StartNew()", "([pscustomobject]@{ Elapsed = [pscustomobject]@{ TotalSeconds = 0 } })");
 
   for (const [scenario, ticks] of [["healthy", 1], ["delayed-ready", 4], ["delayed-process", 3], ["flaky-ready", 3],
     ["never-ready", null], ["exits", null], ["restarts", null], ["exits-during-probe", null], ["multiple-processes", null]] as const) {
@@ -331,7 +312,7 @@ describe("installer port selection", () => {
       for (const [input, port] of [["\n", 2206], ["3100\n", 3100], ["00080\n", 80], ["0\n65536\nabc\n1.5\n99999999999999999999\n65535\n", 65535]] as const) {
         const result = spawnSync("sh", ["-c", `
           set -eu
-          ${shellFunctions("valid_port", "prompt_port", "toml_escape", "write_config").replaceAll("/dev/tty", "/dev/null")}
+          ${shellFunctions(installer, "valid_port", "prompt_port", "toml_escape", "write_config").replaceAll("/dev/tty", "/dev/null")}
           prompt_line() { IFS= read -r prompt_value; }
           chown() { :; }
           config_dir=$TEST_CONFIG_DIR
@@ -369,7 +350,7 @@ describe("server installer update output", () => {
         if (start < 0) throw new Error("Missing installer entry point");
         const result = spawnSync("sh", ["-c", `
           set -eu
-          ${shellFunctions("log", "fail", "print_install_result")}
+          ${shellFunctions(installer, "log", "fail", "print_install_result")}
           config_dir=$TEST_DIRECTORY
           config_file=$config_dir/config.toml
           theme_dir=$config_dir/themes
@@ -439,7 +420,7 @@ describe("server bundle installation", () => {
         if (start < 0) throw new Error("Missing installer entry point");
         const result = spawnSync("sh", ["-c", `
           set -eu
-          ${shellFunctions("log", "fail", "print_install_result")}
+          ${shellFunctions(installer, "log", "fail", "print_install_result")}
           config_dir=$TEST_DIRECTORY/config
           config_file=$config_dir/config.toml
           theme_dir=$config_dir/themes
@@ -477,7 +458,7 @@ describe("installer menu", () => {
     const dispatch = installer.slice(installer.indexOf("\nmode=menu"), installer.indexOf("\nfor required_command"));
     return spawnSync("sh", ["-c", `
       set -eu
-      ${shellFunctions("show_menu", "confirm_purge", "fail", "usage").replaceAll("/dev/tty", "/dev/null")}
+      ${shellFunctions(installer, "show_menu", "confirm_purge", "fail", "usage").replaceAll("/dev/tty", "/dev/null")}
       server_binary=/nonexistent/nodeflare
       prompt_line() { IFS= read -r prompt_value; }
       id() { printf '0'; }
@@ -532,7 +513,7 @@ describe("agent installer manual update", () => {
   });
 
   test("Linux installation accepts a presence-only remote disable flag", () => {
-    const functions = agentShellFunctions("parse_agent_args", "fail", "usage");
+    const functions = shellFunctions(agentInstaller, "parse_agent_args", "fail", "usage");
     for (const [args, expected] of [
       [[], "false"], [["--disable-remote"], "true"],
       [["--disable-remote", "false"], null], [["--disable-remote=true"], null],
@@ -549,7 +530,7 @@ describe("agent installer manual update", () => {
     const systemd = join(directory, "nodeflare-agent.service");
     const openrc = join(directory, "nodeflare-agent.openrc");
     try {
-      const functions = agentShellFunctions("load_installed_agent_config");
+      const functions = shellFunctions(agentInstaller, "load_installed_agent_config");
       for (const position of ["absent", "before", "after"]) {
         const prefix = position === "before" ? "--disable-remote " : "";
         const suffix = position === "after" ? " --disable-remote" : "";
@@ -585,7 +566,7 @@ describe("agent installer manual update", () => {
 
   test("accepts only the optional download mirror", () => {
     expect(spawnSync("sh", ["-n"], { input: agentInstaller }).status).toBe(0);
-    const functions = agentShellFunctions("update_agent", "load_installed_agent_config", "fail", "usage");
+    const functions = shellFunctions(agentInstaller, "update_agent", "load_installed_agent_config", "fail", "usage");
     for (const disabled of [true, false]) {
       for (const mirror of [[], ["-m", "https://gh-proxy.com"]]) {
         const accepted = spawnSync("sh", ["-c", `
@@ -628,7 +609,7 @@ describe("agent installer manual update", () => {
       .split("\n")
       .filter((line) => /^(SERVICE_NAME|INSTALL_DIR|AGENT_FILE|STATE_ROOT|STATE_DIR|SERVICE_FILE|OPENRC_FILE)=/.test(line))
       .join("\n");
-    const functions = agentShellFunctions(
+    const functions = shellFunctions(agentInstaller,
       "log", "fail", "usage", "safe_value", "detect_glibc_version", "glibc_is_supported",
       "ensure_curl", "cleanup_agent_install", "stop_agent", "verify_agent_started",
       "ensure_not_agent_service", "explain_exec_failure", "parse_agent_args", "install_agent",
@@ -636,8 +617,10 @@ describe("agent installer manual update", () => {
     // The installer exits on failure (fail() calls exit), so the recorded URLs
     // are read from the file afterwards rather than printed by the script.
     const requestedUrls = (mirror: string[]) => {
-      const log = join(mkdtempSync(join(tmpdir(), "nodeflare-mirror-probe-")), "urls.log");
-      spawnSync("sh", ["-c", `
+      const directory = mkdtempSync(join(tmpdir(), "nodeflare-mirror-probe-"));
+      const log = join(directory, "urls.log");
+      try {
+        spawnSync("sh", ["-c", `
       set -eu
       ${constants}
       INSTALL_DIR="$PROBE_DIR/opt"
@@ -674,14 +657,12 @@ describe("agent installer manual update", () => {
       sha256sum() { printf '0000000000000000000000000000000000000000000000000000000000000000  -\\n'; }
       install_agent "$@" || true
     `, "agent-test", "-e", "https://panel.example.com", "-t", "token", ...mirror], {
-        encoding: "utf8",
-        env: {
-          ...process.env,
-          PROBE_LOG: log,
-          PROBE_DIR: mkdtempSync(join(tmpdir(), "nodeflare-mirror-dir-")),
-        },
-      });
-      return readFileSync(log, "utf8").trim().split("\n").filter(Boolean);
+          env: { ...process.env, PROBE_LOG: log, PROBE_DIR: directory },
+        });
+        return readFileSync(log, "utf8").trim().split("\n").filter(Boolean);
+      } finally {
+        rmSync(directory, { recursive: true, force: true });
+      }
     };
 
     const plain = requestedUrls([]);
@@ -712,7 +693,7 @@ describe("agent installer service safety", () => {
       for (const init of ["systemd", "openrc"]) {
         const result = spawnSync("sh", ["-c", `
           set -eu
-          ${agentShellFunctions("fail", "stop_agent")}
+          ${shellFunctions(agentInstaller, "fail", "stop_agent")}
           init_system=$TEST_INIT
           had_service=true
           SERVICE_NAME=nodeflare-agent
@@ -747,7 +728,7 @@ describe("agent installer service safety", () => {
           set -eu
           init_system=systemd
           SERVICE_NAME=nodeflare-agent
-          ${agentShellFunctions("fail", "ensure_not_agent_service").replaceAll('"/proc/$$/cgroup"', '"$TEST_CGROUP_FILE"')}
+          ${shellFunctions(agentInstaller, "fail", "ensure_not_agent_service").replaceAll('"/proc/$$/cgroup"', '"$TEST_CGROUP_FILE"')}
           ensure_not_agent_service
           printf 'safe-to-stop'
         `], { env: { ...process.env, TEST_CGROUP_FILE: path }, encoding: "utf8" });

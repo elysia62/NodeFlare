@@ -3,22 +3,9 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { spawnSync } from "node:child_process";
 import { delimiter, join } from "node:path";
 import { tmpdir } from "node:os";
+import { powershellFunctions, shellFunctions } from "./test/installerFunctions";
 
 const serverSource = readFileSync(new URL("../../install.sh", import.meta.url), "utf8");
-
-function shellFunctions(source: string, ...names: string[]) {
-  return names.map((name) => {
-    const body = source.match(new RegExp(`^${name}\\(\\) \\{[\\s\\S]*?^\\}`, "m"))?.[0];
-    if (!body) throw new Error(`Missing shell function: ${name}`);
-    return body;
-  }).join("\n");
-}
-
-function powershellFunction(source: string, name: string) {
-  const body = source.match(new RegExp(`^function ${name} \\{[\\s\\S]*?^\\}`, "m"))?.[0];
-  if (!body) throw new Error(`Missing PowerShell function: ${name}`);
-  return body;
-}
 
 describe("updates wait for the previous service to stop", () => {
   const cases = [
@@ -238,7 +225,7 @@ describe("Windows update process lifecycle", () => {
           function Start-Sleep { $script:Ticks++ }
           function Stop-Install([string]$Message) { throw $Message }
           function Write-InstallError([string]$Message) { throw $Message }
-          ${powershellFunction(source, stop)}
+          ${powershellFunctions(source, stop)}
           try { ${stop}; Write-Output "replaced:$script:Ticks" } catch { Write-Output blocked; exit 1 }
         `], { env: { ...process.env, TEST_MODE: mode }, encoding: "utf8", timeout: processTimeout });
         expect(result.error).toBeUndefined();
@@ -266,7 +253,7 @@ describe("Windows update process lifecycle", () => {
         $ShareDir = Join-Path $InstallDir "share"
         $PreviousInstall = Join-Path $env:TEST_DIRECTORY "backup"
         $HadPreviousInstall = $HadPreviousShare = $true
-        ${powershellFunction(source, "Restore-ServerFiles")}
+        ${powershellFunctions(source, "Restore-ServerFiles")}
         Restore-ServerFiles
       `], { env: { ...process.env, TEST_DIRECTORY: directory }, encoding: "utf8", timeout: processTimeout });
       expect(result.error).toBeUndefined();

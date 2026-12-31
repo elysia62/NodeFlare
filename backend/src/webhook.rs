@@ -122,37 +122,20 @@ fn request_headers(input: &str) -> Result<HeaderMap> {
     Ok(headers)
 }
 
-pub fn render(template: &str, message: &Message<'_>, tz: &str) -> Result<String> {
-    let time = crate::notify::format_notification_time(tz);
-    let mut remaining = template;
-    let mut output = String::with_capacity(template.len());
-    while let Some(start) = remaining.find("{{") {
-        output.push_str(&remaining[..start]);
-        remaining = &remaining[start..];
-        let Some(end) = remaining.find("}}") else {
-            break;
-        };
-        let key = &remaining[2..end];
-        let value = match key {
-            "title" => Some(message.title),
-            "server" | "node" => Some(message.node),
-            "message" => Some(message.message),
-            "event" => Some(message.event),
-            "site" => Some(message.site),
-            "time" => Some(time.as_str()),
-            _ => None,
-        };
-        if let Some(value) = value {
-            // Scan only the template: replacement data may itself contain
-            // {{tokens}} and must never be expanded a second time.
-            let encoded = serde_json::to_string(value)?;
-            output.push_str(&encoded[1..encoded.len() - 1]);
-        } else {
-            output.push_str(&remaining[..end + 2]);
-        }
-        remaining = &remaining[end + 2..];
-    }
-    output.push_str(remaining);
+fn render(template: &str, message: &Message<'_>, tz: &str) -> Result<String> {
+    let output = crate::notify::render_template(
+        template,
+        &[
+            ("title", message.title),
+            ("server", message.node),
+            ("node", message.node),
+            ("message", message.message),
+            ("event", message.event),
+            ("site", message.site),
+            ("time", &crate::notify::format_notification_time(tz)),
+        ],
+        crate::notify::TemplateFormat::Json,
+    )?;
     serde_json::from_str::<Value>(&output)
         .map_err(|_| anyhow::anyhow!("Webhook 请求体必须是有效 JSON，占位符需放在引号内"))?;
     Ok(output)

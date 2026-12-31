@@ -239,13 +239,54 @@ pub async fn all_server_ids(db: &Database) -> Result<HashSet<String>> {
         .collect())
 }
 
+type ServerQuery<'q> = sqlx::query::Query<'q, sqlx::Any, sqlx::any::AnyArguments>;
+
+// INSERT and UPDATE share the placeholder order from name through auto_update.
+fn bind_server_fields<'q>(
+    query: ServerQuery<'q>,
+    input: &ServerInput,
+    timestamp: i64,
+    rx_correction: i64,
+    tx_correction: i64,
+) -> ServerQuery<'q> {
+    query
+        .bind(input.name.trim())
+        .bind(input.region.trim())
+        .bind(input.group_name.trim())
+        .bind(input.tags.trim())
+        .bind(i64::from(input.hidden))
+        .bind(renewed_expiry(
+            input.expires_at,
+            input.billing_cycle,
+            input.auto_renewal,
+            timestamp,
+        ))
+        .bind(input.traffic_limit)
+        .bind(&input.traffic_limit_type)
+        .bind(input.price)
+        .bind(input.billing_cycle)
+        .bind(input.currency.to_ascii_uppercase())
+        .bind(i64::from(input.auto_renewal))
+        .bind(input.network_interface.trim())
+        .bind(input.reset_day)
+        .bind(input.reset_timezone.trim())
+        .bind(input.report_interval)
+        .bind(input.collect_interval)
+        .bind(rx_correction)
+        .bind(tx_correction)
+        .bind(input.agent_mirror.trim().trim_end_matches('/'))
+        .bind(i64::from(input.agent_remote_control))
+        .bind(i64::from(input.offline_notify_disabled))
+        .bind(i64::from(input.auto_update))
+}
+
 pub async fn create_server(db: &Database, input: &ServerInput) -> Result<(String, String)> {
     let id = uuid::Uuid::new_v4().to_string();
     let token = auth::random_token(32);
     let token_hash = auth::token_hash(&token);
     let timestamp = now();
     let mut transaction = db.pool().begin().await?;
-    sqlx::query(db.sql(
+    let query = sqlx::query(db.sql(
         "INSERT INTO servers( \
          id, token_hash, name, region, group_name, tags, hidden, expires_at, traffic_limit, \
          traffic_limit_type, price, billing_cycle, currency, auto_renewal, last_ip, ip_v4, ip_v6, \
@@ -255,35 +296,14 @@ pub async fn create_server(db: &Database, input: &ServerInput) -> Result<(String
          ?, ?, ?, ?, ?, ?, ?, (SELECT COALESCE(MAX(sort_order), -1) + 1 FROM servers))",
     ))
     .bind(&id)
-    .bind(&token_hash)
-    .bind(input.name.trim())
-    .bind(input.region.trim())
-    .bind(input.group_name.trim())
-    .bind(input.tags.trim())
-    .bind(i64::from(input.hidden))
-    .bind(renewed_expiry(
-        input.expires_at,
-        input.billing_cycle,
-        input.auto_renewal,
+    .bind(&token_hash);
+    bind_server_fields(
+        query,
+        input,
         timestamp,
-    ))
-    .bind(input.traffic_limit)
-    .bind(&input.traffic_limit_type)
-    .bind(input.price)
-    .bind(input.billing_cycle)
-    .bind(input.currency.to_ascii_uppercase())
-    .bind(i64::from(input.auto_renewal))
-    .bind(input.network_interface.trim())
-    .bind(input.reset_day)
-    .bind(input.reset_timezone.trim())
-    .bind(input.report_interval)
-    .bind(input.collect_interval)
-    .bind(input.net_rx_total.or(input.rx_correction).unwrap_or(0))
-    .bind(input.net_tx_total.or(input.tx_correction).unwrap_or(0))
-    .bind(input.agent_mirror.trim().trim_end_matches('/'))
-    .bind(i64::from(input.agent_remote_control))
-    .bind(i64::from(input.offline_notify_disabled))
-    .bind(i64::from(input.auto_update))
+        input.net_rx_total.or(input.rx_correction).unwrap_or(0),
+        input.net_tx_total.or(input.tx_correction).unwrap_or(0),
+    )
     .bind(timestamp)
     .bind(timestamp)
     .execute(&mut *transaction)
@@ -350,45 +370,25 @@ pub async fn update_server(db: &Database, id: &str, input: &ServerInput) -> Resu
         } else {
             previous.try_get("tx_correction")?
         });
-    sqlx::query(db.sql(
+    let query = sqlx::query(db.sql(
         "UPDATE servers SET name=?, region=?, group_name=?, tags=?, hidden=?, expires_at=?, \
          traffic_limit=?, traffic_limit_type=?, price=?, billing_cycle=?, currency=?, auto_renewal=?, \
          network_interface=?, reset_day=?, reset_timezone=?, report_interval=?, collect_interval=?, rx_correction=?, \
          tx_correction=?, agent_mirror=?, agent_remote_control=?, offline_notify_disabled=?, auto_update=?, updated_at=? \
          WHERE id=?",
-    ))
-    .bind(input.name.trim())
-    .bind(input.region.trim())
-    .bind(input.group_name.trim())
-    .bind(input.tags.trim())
-    .bind(i64::from(input.hidden))
-    .bind(renewed_expiry(
-        input.expires_at,
-        input.billing_cycle,
-        input.auto_renewal,
-        timestamp,
-    ))
-    .bind(input.traffic_limit)
-    .bind(&input.traffic_limit_type)
-    .bind(input.price)
-    .bind(input.billing_cycle)
-    .bind(input.currency.to_ascii_uppercase())
-    .bind(i64::from(input.auto_renewal))
-    .bind(input.network_interface.trim())
-    .bind(input.reset_day)
-    .bind(input.reset_timezone.trim())
-    .bind(input.report_interval)
-    .bind(input.collect_interval)
-    .bind(rx_correction)
-    .bind(tx_correction)
-    .bind(input.agent_mirror.trim().trim_end_matches('/'))
-    .bind(i64::from(input.agent_remote_control))
-    .bind(i64::from(input.offline_notify_disabled))
-    .bind(i64::from(input.auto_update))
-    .bind(timestamp)
-    .bind(id)
-    .execute(&mut *transaction)
-    .await?;
+    ));
+    bind_server_fields(query, input, timestamp, rx_correction, tx_correction)
+        .bind(timestamp)
+        .bind(id)
+        .execute(&mut *transaction)
+        .await?;
+    if input.expires_at.is_none() || (input.auto_renewal && input.billing_cycle > 0) {
+        // Cancels retries too, via the notification outbox foreign key.
+        sqlx::query(db.sql("DELETE FROM alert_states WHERE state_key=?"))
+            .bind(format!("expiry:{id}"))
+            .execute(&mut *transaction)
+            .await?;
+    }
     // Keep the snapshot and calibration atomic, without changing last-seen.
     let latest: Option<String> =
         sqlx::query_scalar(db.sql("SELECT latest_json FROM server_latest_state WHERE server_id=?"))
@@ -536,17 +536,25 @@ pub async fn agent_install_token(db: &Database, id: &str) -> Result<Option<Strin
 pub async fn rotate_agent_token(db: &Database, id: &str) -> Result<Option<String>> {
     let token = auth::random_token(32);
     let mut transaction = db.begin_write().await?;
-    let result = sqlx::query(db.sql("UPDATE servers SET token_hash=?, updated_at=? WHERE id=?"))
-        .bind(auth::token_hash(&token))
-        .bind(now())
-        .bind(id)
-        .execute(&mut *transaction)
-        .await?;
+    let result = sqlx::query(
+        db.sql("UPDATE servers SET token_hash=?, agent_instance='', updated_at=? WHERE id=?"),
+    )
+    .bind(auth::token_hash(&token))
+    .bind(now())
+    .bind(id)
+    .execute(&mut *transaction)
+    .await?;
     if result.rows_affected() == 0 {
         transaction.rollback().await?;
         return Ok(None);
     }
     sqlx::query(db.sql("DELETE FROM server_install_tokens WHERE server_id=?"))
+        .bind(id)
+        .execute(&mut *transaction)
+        .await?;
+    // The new installation may report counters from a different machine.
+    // Preserve this cycle's usage and calibration, but do not diff across hosts.
+    sqlx::query(db.sql("UPDATE server_traffic_state SET baseline_pending=1 WHERE server_id=?"))
         .bind(id)
         .execute(&mut *transaction)
         .await?;
@@ -563,16 +571,26 @@ pub async fn server_name(db: &Database, id: &str) -> Result<Option<String>> {
     )
 }
 
+pub async fn bind_agent_instance(db: &Database, id: &str, instance: &str) -> Result<bool> {
+    let result =
+        sqlx::query(db.sql("UPDATE servers SET agent_instance=? WHERE id=? AND agent_instance=''"))
+            .bind(instance)
+            .bind(id)
+            .execute(db.pool())
+            .await?;
+    Ok(result.rows_affected() == 1)
+}
+
 pub async fn agent_identity(db: &Database, token: &str) -> Result<Option<AgentIdentity>> {
     let token_hash = auth::token_hash(token);
     // Use UNION ALL so SQLite and PostgreSQL hit both `servers(token_hash)` and
     // `server_install_tokens(token_hash)` primary/unique indexes instead of scanning `servers`.
     let row = sqlx::query(db.sql(
         "SELECT id, hidden, report_interval, reset_day, reset_timezone, rx_correction, \
-         tx_correction FROM servers WHERE token_hash=? \
+         tx_correction, agent_instance FROM servers WHERE token_hash=? \
          UNION ALL \
          SELECT s.id, s.hidden, s.report_interval, s.reset_day, s.reset_timezone, s.rx_correction, \
-         s.tx_correction FROM server_install_tokens t \
+         s.tx_correction, s.agent_instance FROM server_install_tokens t \
          JOIN servers s ON s.id=t.server_id WHERE t.token_hash=? \
          LIMIT 1",
     ))
@@ -599,6 +617,7 @@ pub async fn agent_identity(db: &Database, token: &str) -> Result<Option<AgentId
         };
         Ok::<AgentIdentity, anyhow::Error>(AgentIdentity {
             server_id: row.try_get("id")?,
+            agent_instance: row.try_get("agent_instance")?,
             hidden: row.try_get::<i64, _>("hidden")? != 0,
             report_interval: row.try_get("report_interval")?,
             reset_day: row.try_get("reset_day")?,
@@ -662,9 +681,18 @@ mod credential_tests {
             .unwrap();
         }
         let alias = agent_install_token(&db, "one").await.unwrap().unwrap();
-        assert!(agent_identity(&db, "primary-one").await.unwrap().is_some());
-        assert!(agent_identity(&db, &alias).await.unwrap().is_some());
+        let instance = "a".repeat(32);
+        let other = "b".repeat(32);
+        assert!(bind_agent_instance(&db, "one", &instance).await.unwrap());
+        assert!(!bind_agent_instance(&db, "one", &other).await.unwrap());
+        for credential in ["primary-one", &alias] {
+            let identity = agent_identity(&db, credential).await.unwrap().unwrap();
+            assert!(identity.accepts_instance(Some(&instance)));
+            assert!(!identity.accepts_instance(Some(&other)));
+            assert!(!identity.accepts_instance(None));
+        }
         let token = rotate_agent_token(&db, "one").await.unwrap().unwrap();
+        assert!(bind_agent_instance(&db, "one", &other).await.unwrap());
         for revoked in ["primary-one", &alias] {
             assert!(agent_identity(&db, revoked).await.unwrap().is_none());
         }

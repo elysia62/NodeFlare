@@ -370,14 +370,15 @@ try {
   assert(installResponse.ok, await installResponse.clone().text());
   const installToken = (await installResponse.json()).agent_token;
   assert(installToken && installToken !== agentToken);
+  await expectSocketStatus("/api/agent/ws", agentToken, 409);
+  await expectSocketStatus("/api/agent/ws", installToken, 409, { "X-NodeFlare-Agent-Instance": "b".repeat(32) });
   const originalPong = once(agent, "pong", { signal: AbortSignal.timeout(5_000) });
   agent.ping();
   await originalPong;
 
-  const originalClosed = waitForSocketClose(agent, "a replacement Agent connected");
+  await closeSocket(agent);
   agent = await openSocket("/api/agent/ws", installToken);
   await waitForJsonMessage(agent, "installed Agent config", (message) => message.type === "config");
-  await originalClosed;
   await closeSocket(agent);
   agent = await openSocket("/api/agent/ws", agentToken, { "X-Forwarded-For": "8.8.8.8" });
   await waitForJsonMessage(agent, "primary Agent config", (message) => message.type === "config");
@@ -520,7 +521,9 @@ try {
   assert.equal((await waitForRemoteTask(taskId, "sent")).command, command);
   await waitForRemoteTask(unconfirmedId, "pending");
 
-  const formerlyOffline = await openSocket("/api/agent/ws", offlineServer.agent_token, {}, recordReplay);
+  const instance = { "X-NodeFlare-Agent-Instance": "a".repeat(32) };
+  await expectSocketStatus("/api/agent/ws", offlineServer.agent_token, 400, { "X-NodeFlare-Agent-Instance": "bad" });
+  const formerlyOffline = await openSocket("/api/agent/ws", offlineServer.agent_token, instance, recordReplay);
   try {
     await waitForJsonMessage(formerlyOffline, "formerly offline Agent config", (message) => message.type === "config");
     const offlinePong = once(formerlyOffline, "pong", { signal: AbortSignal.timeout(5_000) });
@@ -530,6 +533,11 @@ try {
   } finally {
     await closeSocket(formerlyOffline);
   }
+  await expectSocketStatus("/api/agent/ws", offlineServer.agent_token, 409, { "X-NodeFlare-Agent-Instance": "b".repeat(32) });
+  await expectSocketStatus("/api/agent/ws", offlineServer.agent_token, 409);
+  const returning = await openSocket("/api/agent/ws", offlineServer.agent_token, instance);
+  await waitForJsonMessage(returning, "bound Agent config", (message) => message.type === "config");
+  await closeSocket(returning);
 
   const result = {
     type: "task_result",

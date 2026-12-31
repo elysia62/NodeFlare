@@ -7,6 +7,7 @@ async fn rollover_fixture() -> (Database, AgentIdentity, i64) {
     sqlx::query("INSERT INTO servers(id,name,token_hash,created_at,updated_at,rx_correction,tx_correction) VALUES ('node','Node','hash',1,1,10000,-50)")
         .execute(db.pool()).await.unwrap();
     let identity = AgentIdentity {
+        agent_instance: String::new(),
         server_id: "node".into(),
         hidden: false,
         report_interval: 60,
@@ -283,6 +284,7 @@ async fn assert_metadata_updates_preserve_persistence(db: &Database) {
             .execute(db.pool()).await.unwrap();
     }
     let identity = AgentIdentity {
+        agent_instance: String::new(),
         server_id: "node".into(),
         hidden: false,
         report_interval: 60,

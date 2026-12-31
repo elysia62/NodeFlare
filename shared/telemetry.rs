@@ -6,6 +6,7 @@ pub mod probe;
 
 pub const AGENT_PROTOCOL_VERSION: &str = "1";
 pub const AGENT_PROTOCOL_HEADER: &str = "x-nodeflare-agent-protocol";
+pub const AGENT_INSTANCE_HEADER: &str = "x-nodeflare-agent-instance";
 pub const AGENT_CAPABILITIES_HEADER: &str = "x-nodeflare-agent-capabilities";
 pub const REQUIRED_AGENT_CAPABILITIES: [&str; 3] = ["metrics-v1", "config-v1", "task-ack-v1"];
 pub const REMOTE_EXEC_CAPABILITY: &str = "remote-exec-v1";
@@ -18,6 +19,13 @@ pub const AGENT_REPORT_MAX_BYTES: usize = 256 * 1024;
 pub const AGENT_REPORT_MAX_DISKS: usize = 128;
 pub const AGENT_REPORT_MAX_GPUS: usize = 32;
 pub const AGENT_REPORT_MAX_LATENCY_RESULTS: usize = 2048;
+
+pub fn valid_agent_instance(value: &str) -> bool {
+    value.len() == 32
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+}
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]

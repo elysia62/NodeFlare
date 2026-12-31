@@ -805,8 +805,8 @@ async fn restore_table<R: Read + Seek + Send>(
         ]);
     // Only these trailing additions may be omitted; restore their schema defaults.
     let defaulted_columns: &[&str] = match table {
-        "servers" => &["reset_timezone", "agent_remote_control"],
-        "server_traffic_state" => &["reset_timezone"],
+        "servers" => &["reset_timezone", "agent_remote_control", "agent_instance"],
+        "server_traffic_state" => &["reset_timezone", "baseline_pending"],
         _ => &[],
     };
     let default_settings = header.columns.len() < columns.len()
@@ -895,6 +895,13 @@ async fn restore<R: Read + Seek + Send>(
     for (table, columns) in tables.iter().zip(schema.iter()) {
         restored += restore_table(&mut archive, db, &mut transaction, table, columns).await?;
     }
+    // A backup can reintroduce expiry retries removed by migration 05.
+    sqlx::query(
+        "DELETE FROM alert_states WHERE state_key IN (\
+         SELECT 'expiry:' || id FROM servers WHERE auto_renewal=1 AND billing_cycle>0)",
+    )
+    .execute(&mut *transaction)
+    .await?;
     // Current-format backups can contain snapshot rows with unset aggregates.
     // Fill them once on import so live queries only read canonical aggregates.
     sqlx::query(
@@ -1050,11 +1057,16 @@ mod tests {
         target.migrate().await.unwrap();
         sqlx::query("INSERT INTO settings(key,value) VALUES ('admin_username','admin'),('admin_password_hash','hash'),('password_client_salt','salt'),('password_scheme','argon2-client-pbkdf2-v1')")
             .execute(source.pool()).await.unwrap();
-        sqlx::query("INSERT INTO servers(id,name,token_hash,created_at,updated_at,reset_timezone,agent_remote_control) VALUES ('node','Node','hash',1,1,'Asia/Shanghai',1)")
+        sqlx::query("INSERT INTO servers(id,name,token_hash,created_at,updated_at,reset_timezone,agent_remote_control,agent_instance) VALUES ('node','Node','hash',1,1,'Asia/Shanghai',1,'0123456789abcdef0123456789abcdef')")
             .execute(source.pool()).await.unwrap();
-        sqlx::query("INSERT INTO server_traffic_state(server_id,used_rx,reset_timezone) VALUES ('node',123,'Asia/Shanghai')")
+        sqlx::query("INSERT INTO server_traffic_state(server_id,used_rx,reset_timezone,baseline_pending) VALUES ('node',123,'Asia/Shanghai',1)")
             .execute(source.pool()).await.unwrap();
         copy_database(&source, &target).await.unwrap();
+        let (instance, pending): (String, i64) = sqlx::query_as(
+            "SELECT agent_instance,baseline_pending FROM servers JOIN server_traffic_state ON server_id=id",
+        ).fetch_one(target.pool()).await.unwrap();
+        assert_eq!(instance, "0123456789abcdef0123456789abcdef");
+        assert_eq!(pending, 1);
         assert_eq!(
             sqlx::query_scalar::<_, i64>("SELECT agent_remote_control FROM servers")
                 .fetch_one(target.pool())
@@ -1091,6 +1103,14 @@ mod tests {
         );
         let old_source = crate::db::connect("sqlite::memory:").await.unwrap();
         old_source.migrate().await.unwrap();
+        sqlx::query("ALTER TABLE servers DROP COLUMN agent_instance")
+            .execute(old_source.pool())
+            .await
+            .unwrap();
+        sqlx::query("ALTER TABLE server_traffic_state DROP COLUMN baseline_pending")
+            .execute(old_source.pool())
+            .await
+            .unwrap();
         sqlx::query("ALTER TABLE servers DROP COLUMN agent_remote_control")
             .execute(old_source.pool())
             .await
@@ -1372,24 +1392,28 @@ mod tests {
         target.migrate().await.unwrap();
         sqlx::query("INSERT INTO settings(key,value) VALUES ('admin_username','admin'),('admin_password_hash','hash'),('password_client_salt','salt'),('password_scheme','argon2-client-pbkdf2-v1')")
             .execute(source.pool()).await.unwrap();
-        sqlx::query("INSERT INTO servers(id,name,token_hash,created_at,updated_at) VALUES ('node','Node','hash',1,1)")
+        sqlx::query("INSERT INTO servers(id,name,token_hash,created_at,updated_at,auto_renewal,billing_cycle) VALUES ('node','Node','hash',1,1,1,30)")
             .execute(source.pool()).await.unwrap();
         // Equal-sized batches exercise the statement cache after nullable float parameters.
         sqlx::query("WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n<200) \
             INSERT INTO metric_history(server_id,timestamp,cpu,cpu_min,cpu_max) \
             SELECT 'node',n,42.5,CASE WHEN n>100 THEN 40.5 END,CASE WHEN n>100 THEN 45.5 END FROM seq")
             .execute(source.pool()).await.unwrap();
-        for active in [true, false] {
+        for (key, active, title) in [
+            ("expiry:node", true, "Expiry"),
+            ("offline:node", true, "Offline"),
+            ("offline:node", false, "Online"),
+        ] {
             crate::db::queries::record_alert(
                 &source,
                 crate::db::queries::AlertObservation {
-                    key: "offline:node",
+                    key,
                     server_id: "node",
                     rule_id: None,
                     active,
                     details: serde_json::json!({"active": active}),
                     notification: Some(crate::db::queries::AlertNotification {
-                        title: if active { "Offline" } else { "Online" },
+                        title,
                         server_name: "Node",
                         message: "Saved event",
                     }),
@@ -1617,7 +1641,7 @@ mod tests {
                 .fetch_all(target.pool())
                 .await
                 .unwrap(),
-            vec![1, 2, 3, 4]
+            vec![1, 2, 3, 4, 5]
         );
         assert!(
             crate::db::queries::agent_identity(&source, "install-token")

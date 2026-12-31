@@ -3,6 +3,7 @@ import { connectLive, reconnectDelay } from "./transport";
 import type { BatchUpdate } from "./live";
 import { gzipSync } from "node:zlib";
 import { createNodeObservation } from "./nodeStatus";
+import { pollWhileActive } from "./refresh";
 
 function compressed(value: unknown): ArrayBuffer {
   return Uint8Array.from(gzipSync(JSON.stringify(value))).buffer;
@@ -207,6 +208,70 @@ describe("live connection lifecycle", () => {
       h.advance(60_000);
       expect(h.sockets).toHaveLength(2);
     } finally { h.restore(); }
+  });
+
+  test("pollers share browser listeners and pause with the live socket", async () => {
+    const h = transportHarness();
+    const attach = spyOn(document, "addEventListener");
+    const detach = spyOn(document, "removeEventListener");
+    const events: string[] = [];
+    const stop = pollWhileActive({
+      interval: 500,
+      onPause: () => events.push("pause"),
+      refresh: async (trigger) => { events.push(trigger); },
+    });
+    try {
+      expect(attach).not.toHaveBeenCalled();
+      h.visibility(true);
+      h.advance(1_000);
+      expect(events).toEqual(["pause"]);
+      h.visibility(false);
+      await Promise.resolve();
+      h.dispose();
+      expect(detach).not.toHaveBeenCalled();
+      h.advance(500);
+      expect(events).toEqual(["pause", "resume", "timer"]);
+      stop();
+      await Promise.resolve();
+      expect(detach).toHaveBeenCalledTimes(1);
+      expect(h.timers.size).toBe(0);
+    } finally {
+      attach.mockRestore();
+      detach.mockRestore();
+      stop();
+      h.restore();
+    }
+  });
+
+  test("a pending poll coalesces rapid resumes, then stops scheduling when caught up", async () => {
+    const h = transportHarness();
+    const events: string[] = [];
+    let finish!: () => void;
+    const stop = pollWhileActive({
+      immediate: true,
+      interval: () => null,
+      refresh: (trigger) => {
+        events.push(trigger);
+        return new Promise<void>((resolve) => { finish = resolve; });
+      },
+    });
+    try {
+      h.dispose();
+      h.visibility(true);
+      h.visibility(false);
+      h.online(false);
+      h.online(true);
+      expect(events).toEqual(["start"]);
+      finish();
+      await Promise.resolve();
+      expect(events).toEqual(["start", "resume"]);
+      finish();
+      await Promise.resolve();
+      expect(h.timers.size).toBe(0);
+    } finally {
+      stop();
+      h.restore();
+    }
   });
 
   test("ignores callbacks from closed sockets and decodes batches in wire order", async () => {

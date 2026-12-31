@@ -20,7 +20,7 @@ const emptyTask: TaskForm = {
 function validHost(value: string) {
   const name = value.trim();
   if (!name || name.length > 50 || /\s|:|[\/@?#\\\[\]]/.test(name)) return false;
-  if (!name || name.startsWith(".") || name.endsWith(".")) return false;
+  if (name.startsWith(".") || name.endsWith(".")) return false;
   const labels = name.split(".");
   if (labels.length === 4 && labels.every((part) => /^\d+$/.test(part))) {
     const octets = labels.map(Number);
@@ -52,7 +52,7 @@ export function LatencyManager({
   onError,
   onNotice,
 }: {
-  locale: UiLocale | string | undefined;
+  locale: UiLocale;
   servers: AdminServer[];
   onError: (message: string) => void;
   onNotice: (message: string) => void;

@@ -61,6 +61,16 @@ export async function testTrafficCalibration(origin: string, context: BrowserCon
     const card = dashboard.locator('.node-card').filter({ hasText: input.name });
     await expect(card).toBeVisible();
     await admin.goto(origin + '/admin');
+    const remove = admin.getByRole('button', { name: /^(删除节点|Delete server)$/ });
+    await expect(remove).toBeVisible();
+    for (const width of [1024, 1280, 1366, 1920]) {
+      await admin.setViewportSize({ width, height: 768 });
+      await expect(remove).toBeInViewport({ ratio: 1 });
+      assert(await remove.evaluate(button => {
+        const list = button.closest('.server-list');
+        return list.scrollLeft === 0 && list.scrollWidth <= list.clientWidth;
+      }), `Server actions overflow at ${width}px`);
+    }
     const edit = async () => {
       await admin.getByRole('button', { name: /^(编辑节点|Edit server)$/ }).click();
       const dialog = admin.getByRole('dialog');

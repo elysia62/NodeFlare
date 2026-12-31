@@ -120,10 +120,19 @@ pub async fn run_periodic(
     last_reports: &HashMap<String, i64>,
     started_at: i64,
 ) -> Result<()> {
+    run_periodic_at(db, settings, last_reports, started_at, db::now()).await
+}
+
+async fn run_periodic_at(
+    db: &Database,
+    settings: &Settings,
+    last_reports: &HashMap<String, i64>,
+    started_at: i64,
+    current: i64,
+) -> Result<()> {
     if !settings.notification_enabled {
         return Ok(());
     }
-    let current = db::now();
     let mut expiry = Vec::new();
     for server in queries::servers_for_alerts(db).await? {
         if settings.maintenance_window.active(&server.id, current) {
@@ -168,7 +177,9 @@ pub async fn run_periodic(
             .await;
         }
 
-        if let Some(expires_at) = server.expires_at {
+        if let Some(expires_at) = server.expires_at
+            && !(server.auto_renewal && server.billing_cycle > 0)
+        {
             let expiring = settings.expiry_alert_days > 0
                 && expires_at >= current
                 && expires_at.saturating_sub(current)
@@ -465,26 +476,6 @@ fn notification_event(title: &str) -> &'static str {
     }
 }
 
-#[cfg(test)]
-async fn deliver_next_with<F, Fut>(db: &Database, deliver: F) -> Result<bool>
-where
-    F: FnOnce(queries::PendingAlertNotification) -> Fut,
-    Fut: std::future::Future<Output = Result<()>>,
-{
-    let Some(notification) = queries::next_notification(db).await? else {
-        return Ok(false);
-    };
-    let id = notification.id.clone();
-    let attempts = notification.attempts;
-    if let Err(error) = deliver(notification).await {
-        queries::retry_notification(db, &id, attempts).await?;
-        tracing::warn!(%error, notification_id = id, "notification scheduled for retry");
-        return Ok(false);
-    }
-    queries::complete_notification(db, &id).await?;
-    Ok(true)
-}
-
 async fn send_telegram(
     settings: &TelegramSettingsView,
     client: &reqwest::Client,
@@ -494,7 +485,16 @@ async fn send_telegram(
     tz: &str,
 ) -> Result<()> {
     validate_settings(settings)?;
-    let text = render(&settings.template, title, server, message, tz);
+    let text = render_template(
+        &settings.template,
+        &[
+            ("title", title),
+            ("server", server),
+            ("message", message),
+            ("time", &format_notification_time(tz)),
+        ],
+        TemplateFormat::Text,
+    )?;
     let mut payload = serde_json::json!({
         "chat_id": settings.chat_id,
         "text": text,
@@ -604,33 +604,58 @@ fn notification_time_at(tz: &str, time: jiff::Timestamp) -> String {
         .to_string()
 }
 
-fn render(template: &str, title: &str, server: &str, message: &str, tz: &str) -> String {
-    let time = format_notification_time(tz);
+pub(crate) enum TemplateFormat {
+    Text,
+    Json,
+}
+
+// Only scan the original template. A value containing {{tokens}} is literal data.
+pub(crate) fn render_template(
+    template: &str,
+    fields: &[(&str, &str)],
+    format: TemplateFormat,
+) -> Result<String> {
     let mut remaining = template;
     let mut output = String::with_capacity(template.len());
-    while let Some(start) = remaining.find("{{") {
-        output.push_str(&remaining[..start]);
-        remaining = &remaining[start..];
-        let Some(end) = remaining.find("}}") else {
+    while let Some((prefix, token)) = remaining.split_once("{{") {
+        let Some((key, rest)) = token.split_once("}}") else {
             break;
         };
-        let key = &remaining[2..end];
-        match key {
-            "title" => output.push_str(title),
-            "server" => output.push_str(server),
-            "message" => output.push_str(message),
-            "time" => output.push_str(&time),
-            _ => output.push_str(&remaining[..end + 2]),
+        output.push_str(prefix);
+        match fields.iter().find(|(name, _)| *name == key) {
+            Some((_, value)) => match format {
+                TemplateFormat::Text => output.push_str(value),
+                TemplateFormat::Json => {
+                    let encoded = serde_json::to_string(value)?;
+                    output.push_str(&encoded[1..encoded.len() - 1]);
+                }
+            },
+            None => {
+                output.push_str("{{");
+                output.push_str(key);
+                output.push_str("}}");
+            }
         }
-        remaining = &remaining[end + 2..];
+        remaining = rest;
     }
     output.push_str(remaining);
-    output
+    Ok(output)
 }
 
 #[cfg(test)]
 mod tests {
     use super::format_notification_time;
+
+    #[test]
+    fn plain_text_preserves_unrecognized_and_incomplete_tokens() {
+        let text = super::render_template(
+            "{{server}} {{message}} {{node}} {{unfinished",
+            &[("server", "A"), ("message", "line1\n\"{{server}}\"")],
+            super::TemplateFormat::Text,
+        )
+        .unwrap();
+        assert_eq!(text, "A line1\n\"{{server}}\" {{node}} {{unfinished");
+    }
 
     #[test]
     fn notification_time_uses_configured_timezone() {
@@ -869,6 +894,76 @@ mod tests {
         crate::db::with_postgres(assert_maintenance_and_digest).await;
     }
 
+    #[tokio::test]
+    async fn expiry_reminders_and_digest_skip_only_effective_auto_renewals() {
+        use crate::db::queries;
+        let db = crate::db::connect("sqlite::memory:").await.unwrap();
+        db.migrate().await.unwrap();
+        let mut settings = crate::db::load_settings(&db).await.unwrap();
+        settings.notification_enabled = true;
+        settings.notification_timezone = "UTC".into();
+        settings.expiry_alert_days = 3;
+        settings.expiry_digest = false;
+        let current = crate::db::now().div_euclid(86_400) * 86_400 + 9 * 3600;
+        let mut input = crate::models::ServerInput {
+            name: "Renewing".into(),
+            billing_cycle: 30,
+            expires_at: Some(current + 3 * 86_400),
+            reset_timezone: "UTC".into(),
+            reset_day: 1,
+            traffic_limit_type: "sum".into(),
+            currency: "CNY".into(),
+            report_interval: 60,
+            collect_interval: 3,
+            ..Default::default()
+        };
+        let (id, _) = queries::create_server(&db, &input).await.unwrap();
+        let reports = Default::default();
+        super::run_periodic_at(&db, &settings, &reports, current, current)
+            .await
+            .unwrap();
+        assert_eq!(
+            queries::next_notification(&db)
+                .await
+                .unwrap()
+                .unwrap()
+                .title,
+            "服务器即将到期"
+        );
+        input.auto_renewal = true;
+        queries::update_server(&db, &id, &input).await.unwrap();
+        assert!(queries::next_notification(&db).await.unwrap().is_none());
+        super::run_periodic_at(&db, &settings, &reports, current, current)
+            .await
+            .unwrap();
+        assert!(queries::next_notification(&db).await.unwrap().is_none());
+
+        input.name = "One-time".into();
+        input.billing_cycle = 0;
+        queries::create_server(&db, &input).await.unwrap();
+        super::run_periodic_at(&db, &settings, &reports, current, current)
+            .await
+            .unwrap();
+        assert_eq!(
+            queries::next_notification(&db)
+                .await
+                .unwrap()
+                .unwrap()
+                .server_name,
+            "One-time"
+        );
+        settings.expiry_digest = true;
+        super::run_periodic_at(&db, &settings, &reports, current, current)
+            .await
+            .unwrap();
+        let due = queries::due_notifications(&db, &Default::default())
+            .await
+            .unwrap();
+        let summary = due.iter().find(|n| n.title == "每日到期汇总").unwrap();
+        assert!(summary.message.contains("One-time"));
+        assert!(!summary.message.contains("Renewing"));
+    }
+
     async fn assert_maintenance_and_digest(db: &crate::db::Database) {
         use crate::db::queries;
         db.migrate().await.unwrap();
@@ -983,11 +1078,13 @@ mod tests {
             .unwrap(),
             ["服务器离线", "服务器恢复在线"]
         );
-        assert!(
-            !super::deliver_next_with(&db, |_| async { anyhow::bail!("temporary failure") })
-                .await
-                .unwrap()
-        );
+        let first = crate::db::queries::next_notification(&db)
+            .await
+            .unwrap()
+            .unwrap();
+        crate::db::queries::retry_notification(&db, &first.id, first.attempts)
+            .await
+            .unwrap();
         assert!(
             crate::db::queries::next_notification(&db)
                 .await
@@ -1021,14 +1118,14 @@ mod tests {
             .await
             .unwrap();
         for expected in ["服务器离线", "服务器恢复在线"] {
-            assert!(
-                super::deliver_next_with(&db, |notification| async move {
-                    assert_eq!(notification.title, expected);
-                    Ok(())
-                })
+            let pending = crate::db::queries::next_notification(&db)
                 .await
                 .unwrap()
-            );
+                .unwrap();
+            assert_eq!(pending.title, expected);
+            crate::db::queries::complete_notification(&db, &pending.id)
+                .await
+                .unwrap();
         }
         assert!(
             crate::db::queries::next_notification(&db)

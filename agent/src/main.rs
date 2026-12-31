@@ -1013,7 +1013,7 @@ fn run(options: &CliOptions, once: bool, print_only: bool) -> Result<()> {
             let timestamp = monotonic_report_timestamp(
                 corrected_timestamp(unix_timestamp(), offset_ms),
                 last_emitted_timestamp,
-                live.as_ref().map_or(0, LiveSender::persisted_through),
+                live.as_deref().map_or(0, LiveSender::persisted_through),
             );
             let collection_started = Instant::now();
             let mut report = collector.collect(&config, timestamp);

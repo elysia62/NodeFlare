@@ -140,21 +140,10 @@ pub async fn history(
     Path(server_id): Path<String>,
     Query(query): Query<HashMap<String, String>>,
 ) -> Result<Response, ApiResponse> {
-    require_dashboard(&state, &headers).await?;
-    require_public_server(&state, &server_id).await?;
-    limit_history_requests(&state, &headers, peer, &server_id)?;
-    let hours = query
-        .get("hours")
-        .and_then(|value| value.parse().ok())
-        .unwrap_or(24);
-    let points = crate::db::queries::history(
-        &state.db,
-        &server_id,
-        hours,
-        query.get("points").and_then(|v| v.parse().ok()),
-    )
-    .await
-    .map_err(ApiResponse::internal)?;
+    let (hours, budget) = history_params(&state, &headers, peer, &server_id, &query).await?;
+    let points = crate::db::queries::history(&state.db, &server_id, hours, budget)
+        .await
+        .map_err(ApiResponse::internal)?;
     Ok(Json(serde_json::json!({"points": points})).into_response())
 }
 
@@ -165,42 +154,35 @@ pub async fn latency_history(
     Path(server_id): Path<String>,
     Query(query): Query<HashMap<String, String>>,
 ) -> Result<Response, ApiResponse> {
-    require_dashboard(&state, &headers).await?;
-    require_public_server(&state, &server_id).await?;
-    limit_history_requests(&state, &headers, peer, &server_id)?;
-    let hours = query
-        .get("hours")
-        .and_then(|value| value.parse().ok())
-        .unwrap_or(24);
-    let history = crate::db::queries::latency_history(
-        &state.db,
-        &server_id,
-        hours,
-        query.get("points").and_then(|v| v.parse().ok()),
-    )
-    .await
-    .map_err(ApiResponse::internal)?;
+    let (hours, budget) = history_params(&state, &headers, peer, &server_id, &query).await?;
+    let history = crate::db::queries::latency_history(&state.db, &server_id, hours, budget)
+        .await
+        .map_err(ApiResponse::internal)?;
     Ok(Json(history).into_response())
 }
 
 /// Shares a budget between history queries for one caller and one valid node.
 /// Loading cards for other nodes must not consume that node's detail budget.
 /// Check visibility first so arbitrary IDs cannot create limiter entries.
-fn limit_history_requests(
+async fn history_params(
     state: &AppState,
     headers: &HeaderMap,
     peer: SocketAddr,
     server_id: &str,
-) -> Result<(), ApiResponse> {
+    query: &HashMap<String, String>,
+) -> Result<(i64, Option<i64>), ApiResponse> {
+    require_dashboard(state, headers).await?;
+    require_public_server(state, server_id).await?;
     let client_ip = super::client_ip(headers, peer, &state.config.trusted_proxies);
     let ip_key = crate::security::rate_limit_ip_key(&client_ip);
-    match state.public_history_requests.check(&ip_key, server_id) {
-        Ok(()) => Ok(()),
-        Err(seconds) => Err(ApiResponse::throttled(
+    if let Err(seconds) = state.public_history_requests.check(&ip_key, server_id) {
+        return Err(ApiResponse::throttled(
             format!("请求过于频繁，请在 {seconds} 秒后重试"),
             seconds,
-        )),
+        ));
     }
+    let number = |key: &str| query.get(key).and_then(|value| value.parse().ok());
+    Ok((number("hours").unwrap_or(24), number("points")))
 }
 
 pub async fn exchange_rates(State(state): State<Arc<AppState>>) -> Result<Response, ApiResponse> {

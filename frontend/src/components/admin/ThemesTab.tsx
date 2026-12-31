@@ -1,6 +1,6 @@
 import { useRef, useState, type FormEvent } from "react";
 import { Check, Download, ExternalLink, Eye, Trash2, Upload } from "lucide-react";
-import { ui } from "../../locale";
+import { ui, type UiLocale } from "../../locale";
 import type { Theme } from "../../types";
 
 type ThemeSourceMode = "repository" | "upload";
@@ -24,7 +24,7 @@ export function ThemesTab({
   onAdd,
   onError,
 }: {
-  locale: string;
+  locale: UiLocale;
   themes: Theme[];
   busy: boolean;
   onActivate: (theme: Theme) => void;

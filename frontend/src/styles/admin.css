@@ -137,7 +137,7 @@
 .select-all { display: inline-flex; align-items: center; flex-direction: row; gap: 7px; color: var(--admin-text); font-size: 13px; }
 
 .server-list { overflow-x: auto; border-top: 1px solid var(--admin-border); }
-.server-list-header, .server-row { display: grid; min-width: 848px; align-items: center; gap: 10px; border-bottom: 1px solid var(--admin-border); grid-template-columns: 18px 20px minmax(140px, .7fr) minmax(200px, 1.6fr) 105px 120px 175px; }
+.server-list-header, .server-row { display: grid; min-width: 729px; align-items: center; gap: 10px; border-bottom: 1px solid var(--admin-border); grid-template-columns: 18px 20px minmax(92px, .7fr) minmax(124px, 1.6fr) 100px 108px 207px; }
 .server-list-header { min-height: 44px; color: var(--admin-muted); font-size: 12px; }
 .server-list-header .select-all { grid-column: 2 / 4; }
 .server-batch-actions { display: flex; justify-content: flex-end; }
@@ -150,7 +150,6 @@
 .server-expiry { font-variant-numeric: tabular-nums; }
 .server-name { display: flex; min-width: 0; flex-direction: column; gap: 3px; }
 .server-row strong { overflow: hidden; color: var(--admin-text); font-size: 14px; text-overflow: ellipsis; white-space: nowrap; }
-.server-row .row-actions { margin-left: 3px; }
 .server-row .icon-btn { width: 32px; height: 32px; }
 .list-empty { padding: 72px 0; color: var(--admin-muted); font-size: 13px; text-align: center; }
 

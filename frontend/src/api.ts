@@ -1,4 +1,4 @@
-import type { AdminServer, AlertRule, AlertRuleInput, Bootstrap, DatabaseMigrationResult, DatabaseStats, ExchangeRates, HistoryPoint, LatencySample, LatencyTask, LatencyTaskInput, LatencyTestPoint, LoginSession, RemoteTask, RemoteTaskCreated, RemoteTaskInput, ServerInput, ServerPatch, Settings, TelegramSettings, TelegramSettingsInput, Theme, ThemeSettingsSchema, TotpSetup, TotpStatus, WebhookSettingsInput, WebhookSettingsView } from "./types";
+import type { AdminServer, AlertRule, AlertRuleInput, Bootstrap, DatabaseMigrationResult, DatabaseStats, ExchangeRates, HistoryPoint, LatencySample, LatencyTask, LatencyTaskInput, LatencyTestPoint, LoginSession, RemoteTask, RemoteTaskCreated, RemoteTaskInput, ServerInput, ServerPatch, Settings, TelegramSettings, Theme, ThemeSettingsSchema, TotpSetup, TotpStatus, WebhookSettingsInput, WebhookSettingsView } from "./types";
 import { localizedError } from "./errors";
 import type { UiLocale } from "./locale";
 
@@ -12,7 +12,7 @@ export const ADMIN_UNAUTHORIZED_EVENT = "nodeflare:admin-unauthorized";
  */
 let activeLocale: UiLocale | undefined;
 
-export function setApiLocale(locale: UiLocale | string | undefined) {
+export function setApiLocale(locale: string | undefined) {
   activeLocale = locale === "en" ? "en" : locale === "zh-CN" ? "zh-CN" : undefined;
 }
 
@@ -55,6 +55,11 @@ async function request<T>(path: string, init: RequestInit = {}, admin = false): 
 export interface SensitiveProof {
   totpCode?: string;
   passwordDerived?: string;
+}
+
+export interface RegistrationStatus {
+  expires_at: number;
+  remaining: number;
 }
 
 function sensitiveHeaders(proof: SensitiveProof): Headers {
@@ -134,7 +139,7 @@ export const api = {
     created_at: number; title: string; server_name: string; channel: string; failure: string;
   }>>("/api/admin/notification-log", { cache: "no-store" }, true),
   telegramSettings: () => request<{ telegram: TelegramSettings | null }>("/api/admin/telegram", {}, true),
-  saveTelegramSettings: (input: TelegramSettingsInput) =>
+  saveTelegramSettings: (input: TelegramSettings) =>
     request<void>("/api/admin/telegram", { method: "PUT", body: JSON.stringify(input) }, true),
   testTelegram: () => request<void>("/api/admin/telegram/test", { method: "POST" }, true),
   webhookSettings: () => request<{ webhooks: WebhookSettingsView[] }>("/api/admin/webhooks", {}, true),
@@ -178,9 +183,10 @@ export const api = {
       { method: "DELETE" },
       true,
     ),
-  registration: () => request<{ expires_at: number; remaining: number }>("/api/admin/registration", { cache: "no-store" }, true),
+  registration: (signal?: AbortSignal) =>
+    request<RegistrationStatus>("/api/admin/registration", { cache: "no-store", signal: requestSignal(signal) }, true),
   openRegistration: (group: string, limit: number) =>
-    request<{ code: string; expires_at: number; remaining: number }>("/api/admin/registration", {
+    request<RegistrationStatus & { code: string }>("/api/admin/registration", {
       method: "POST", body: JSON.stringify({ group, limit }),
     }, true),
   closeRegistration: () => request<void>("/api/admin/registration", { method: "DELETE" }, true),

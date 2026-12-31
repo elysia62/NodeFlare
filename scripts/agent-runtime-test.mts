@@ -82,7 +82,17 @@ try {
   });
   upgradeServer = createHttpServer();
   let redirected = false;
+  const instances = new Map<string, string>();
   upgradeServer.on("upgrade", (request, socket, head) => {
+    const id = request.headers["x-nodeflare-agent-instance"];
+    assert(typeof id === "string" && /^[0-9a-f]{32}$/.test(id));
+    const auth = request.headers.authorization;
+    if (instances.has(auth)) {
+      assert.equal(id, instances.get(auth), "Instance must survive redirects, reconnects and restarts");
+    } else {
+      assert(![...instances.values()].includes(id), "Independent state directories must have unique IDs");
+      instances.set(auth, id);
+    }
     for (const [name, expected] of Object.entries(agentProtocolHeaders)) {
       const permitted = request.headers.authorization !== "Bearer runtime-remote-disabled";
       const value = !permitted && name === "x-nodeflare-agent-capabilities"

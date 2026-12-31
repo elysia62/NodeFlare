@@ -1,4 +1,4 @@
-import type { TelegramSettings, TelegramSettingsInput, WebhookPreset, WebhookSettingsInput, WebhookSettingsView } from "./types";
+import type { TelegramSettings, WebhookPreset, WebhookSettingsInput, WebhookSettingsView } from "./types";
 import { WEBHOOK_PRESETS, WEBHOOK_PREVIEW_VALUES, renderWebhookBody } from "./webhook";
 
 export type NotificationChannel = "telegram" | WebhookPreset;
@@ -11,7 +11,7 @@ export interface SavedNotificationChannels {
 export type WebhookDraft = Omit<WebhookSettingsInput, "enabled">;
 export interface NotificationDraft {
   channels: NotificationChannel[];
-  telegram: Omit<TelegramSettingsInput, "enabled">;
+  telegram: Omit<TelegramSettings, "enabled">;
   webhooks: Record<WebhookPreset, WebhookDraft>;
 }
 
@@ -47,7 +47,7 @@ export function notificationDraft(saved: SavedNotificationChannels, enabled: boo
 }
 
 export function notificationUpdates(draft: NotificationDraft, saved: SavedNotificationChannels): {
-  telegram: TelegramSettingsInput | null;
+  telegram: TelegramSettings | null;
   webhooks: WebhookSettingsInput[];
 } {
   return {

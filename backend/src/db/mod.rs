@@ -1232,7 +1232,7 @@ mod tests {
                     .iter()
                     .map(|migration| migration.version)
                     .collect::<Vec<_>>(),
-                vec![1, 2, 3, 4]
+                vec![1, 2, 3, 4, 5]
             );
         }
         db.migrate().await.unwrap();
@@ -1330,7 +1330,7 @@ mod tests {
                 .fetch_all(db.pool())
                 .await
                 .unwrap(),
-            vec![1, 2, 3, 4]
+            vec![1, 2, 3, 4, 5]
         );
     }
 

@@ -48,11 +48,15 @@ Charts request a point count based on screen width. Probe details calculate min,
 
 ## Dashboard and Node Management
 
+- **Use one node per server.** A second connection receives HTTP 409 while an Agent is online, even with a newly generated install command. The first connection from an updated Agent binds the node to the `instance-id` in its local state directory. This protects the node while the host is offline. Do not copy this file to another host. Older Agents without an instance ID only have protection against simultaneous connections.
+- **Moving a node or fixing a mistaken installation.** Stop any unintended Agent. In Servers, reset the node’s Agent credentials and run the new command only on the intended host. This clears the binding and revokes all old credentials. Current billing period usage is preserved, and the first new report sets the counter baseline. If traffic was mixed, edit the node and calibrate the upload and download totals against your provider’s figures.
 - **Returning to the dashboard** triggers a snapshot request and reconnects the live stream. While the browser has network access, the previous state remains visible for about two seconds. If observations expire and fresh data is still missing, the dashboard shows a pending state. Going offline shows it immediately. The server caches public and admin server lists separately for 500 ms and clears them on edits.
 - **Batch edit** updates up to 500 nodes at once. Set groups, tags, visibility, offline alerts, automatic updates, upload and history intervals, or assign or remove one probe task. Blank fields retain their values. If any node fails validation, the entire batch rolls back.
 - **Batch enrollment** opens a 10-minute window for 1–100 machines. The code appears only when the window opens. Run the command once per host to register its hostname and obtain a unique credential. New nodes are hidden with remote execution disabled. Closing or replacing the window, filling all slots or restarting the server invalidates the code. Use HTTPS and keep the command private. FreeBSD enrollment requires curl.
 
 ## Notifications and Maintenance
+
+Expiry reminders and daily digests exclude nodes with automatic renewal enabled and a positive billing cycle. Automatic renewal extends the date in the panel only. Your provider handles billing and subscription renewal.
 
 Pending offline, recovery and expiry alerts are grouped separately by type, up to eight nodes per message. Optional notifications cover admin sign-ins, successful automatic renewal counts and daily expiry digests. Digests replace individual expiry reminders and run once from 09:00 in the notification time zone on days with qualifying nodes.
 

@@ -1,9 +1,11 @@
+import type { UiLocale } from "./locale";
+
 export interface Config {
   site_name: string;
   site_description: string;
   site_announcement: string;
   logo_url: string;
-  locale: "zh-CN" | "en";
+  locale: UiLocale;
   public_dashboard: boolean;
   offline_threshold_seconds: number;
   history_retention_days: number;
@@ -105,19 +107,11 @@ interface GpuMetric {
 
 export type TrafficLimitType = "sum" | "max" | "min" | "up" | "down";
 
-export interface LatencySample {
-  sample_count?: number;
-  valid_count?: number;
-  last_timestamp?: number;
-  task_id: string;
-  server_id: string;
+interface ProbeTarget {
   name: string;
   task_type: "tcp" | "icmp";
   target: string;
   port: number | null;
-  timestamp: number;
-  latency_ms: number;
-  packet_loss: number;
 }
 
 export interface LiveLatencyResult {
@@ -127,30 +121,26 @@ export interface LiveLatencyResult {
   packet_loss: number;
 }
 
-export interface LatencyTestPoint {
+export interface LatencySample extends LiveLatencyResult, ProbeTarget {
+  server_id: string;
+  sample_count?: number;
+  valid_count?: number;
+  last_timestamp?: number;
+}
+
+export interface LatencyTestPoint extends ProbeTarget {
   id: string;
-  name: string;
-  task_type: "tcp" | "icmp";
-  target: string;
-  port: number | null;
   interval_seconds: number;
 }
 
-export interface LatencyTask {
-  id: string;
-  name: string;
-  task_type: "tcp" | "icmp";
-  target: string;
-  port: number | null;
-  interval_seconds: number;
+export interface LatencyTask extends LatencyTestPoint {
   default_enabled: boolean;
   server_ids: string[];
 }
 
-export type LatencyTaskInput = Pick<LatencyTask, "name" | "task_type" | "target" | "port" | "interval_seconds" | "default_enabled" | "server_ids">;
+export type LatencyTaskInput = Omit<LatencyTask, "id">;
 
-interface ServerSummary {
-  id: string;
+interface ServerProfile {
   name: string;
   region: string;
   group_name: string;
@@ -163,6 +153,10 @@ interface ServerSummary {
   currency: string;
   auto_renewal: boolean;
   reset_day: number;
+}
+
+interface ServerSummary extends ServerProfile {
+  id: string;
   timestamp: number | null;
   cpu: number | null;
   load1: number | null;
@@ -207,22 +201,25 @@ export interface Server extends ServerSummary {
   latency: LatencySample[];
 }
 
-export interface AdminServer extends ServerSummary {
-  remote_control: boolean | null;
-  agent_remote_control: boolean;
+interface ServerOptions {
   hidden: boolean;
-  last_ip: string;
-  ip_v4: string;
-  ip_v6: string;
   network_interface: string;
   reset_timezone: string;
   report_interval: number;
   collect_interval: number;
-  rx_correction: number;
-  tx_correction: number;
   agent_mirror: string;
+  agent_remote_control: boolean;
   offline_notify_disabled: boolean;
   auto_update: boolean;
+}
+
+export interface AdminServer extends ServerSummary, ServerOptions {
+  remote_control: boolean | null;
+  last_ip: string;
+  ip_v4: string;
+  ip_v6: string;
+  rx_correction: number;
+  tx_correction: number;
 }
 
 export interface HistoryPoint {
@@ -262,30 +259,9 @@ export type ServerPatch = Partial<Pick<ServerInput, "group_name" | "tags" | "hid
   remove_task?: string;
 };
 
-export interface ServerInput {
-  name: string;
-  region: string;
-  group_name: string;
-  tags: string;
-  hidden: boolean;
-  expires_at: number | null;
-  traffic_limit: number;
-  traffic_limit_type: TrafficLimitType;
-  price: number;
-  billing_cycle: number;
-  currency: string;
-  auto_renewal: boolean;
-  network_interface: string;
-  reset_day: number;
-  report_interval: number;
-  reset_timezone: string;
-  collect_interval: number;
+export interface ServerInput extends ServerProfile, ServerOptions {
   net_rx_total?: number;
   net_tx_total?: number;
-  agent_mirror: string;
-  agent_remote_control: boolean;
-  offline_notify_disabled: boolean;
-  auto_update: boolean;
 }
 
 export interface Settings extends Omit<Config, "password_client_salt"> {
@@ -314,8 +290,6 @@ export interface TelegramSettings {
   message_thread_id: number | null;
   template: string;
 }
-
-export type TelegramSettingsInput = TelegramSettings;
 
 export type WebhookPreset = "custom" | "bark" | "discord" | "slack" | "wecom" | "dingtalk" | "feishu" | "ntfy" | "gotify";
 
@@ -351,9 +325,7 @@ export interface AlertRule {
   server_ids: string[];
 }
 
-export interface AlertRuleInput extends Omit<AlertRule, "id" | "enabled"> {
-  enabled: boolean;
-}
+export type AlertRuleInput = Omit<AlertRule, "id">;
 
 export interface DatabaseStats {
   kind: "sqlite" | "postgresql";

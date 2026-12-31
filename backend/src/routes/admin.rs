@@ -265,11 +265,14 @@ pub async fn server_rotate_token(
 ) -> Result<Response, ApiResponse> {
     validate_id(&id)?;
     super::auth::require_sensitive_headers(&state, &user, &headers).await?;
+    let server_lock = state.server_lock(&id).await;
+    let _server_guard = server_lock.lock().await;
+    flush_agent(&state, &id).await?;
     let token = crate::db::queries::rotate_agent_token(&state.db, &id)
         .await
         .map_err(ApiResponse::internal)?
         .ok_or_else(|| ApiResponse::not_found("节点不存在"))?;
-    state.disconnect_agent(&id).await;
+    state.live_reports.write().await.remove(&id);
     Ok(Json(serde_json::json!({"agent_token": token})).into_response())
 }
 

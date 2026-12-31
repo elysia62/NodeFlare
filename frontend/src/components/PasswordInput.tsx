@@ -2,7 +2,7 @@ import { Eye, EyeOff } from "lucide-react";
 import { useState, type InputHTMLAttributes } from "react";
 import { ui, type UiLocale } from "../locale";
 
-export function PasswordInput({ locale, ...props }: Omit<InputHTMLAttributes<HTMLInputElement>, "type"> & { locale?: UiLocale | string }) {
+export function PasswordInput({ locale, ...props }: Omit<InputHTMLAttributes<HTMLInputElement>, "type"> & { locale: UiLocale }) {
   const [visible, setVisible] = useState(false);
   const showLabel = ui(locale, "显示密码", "Show password");
   const hideLabel = ui(locale, "隐藏密码", "Hide password");

@@ -119,6 +119,10 @@ fn dual_stack_reporting_keeps_websocket_authentication_and_protocol_headers() {
                     super::AGENT_PROTOCOL_VERSION
                 );
                 assert_eq!(
+                    request.headers()[super::telemetry::AGENT_INSTANCE_HEADER],
+                    "a".repeat(32)
+                );
+                assert_eq!(
                     request.headers()[super::AGENT_CAPABILITIES_HEADER],
                     super::agent_capabilities(false)
                 );
@@ -137,6 +141,7 @@ fn dual_stack_reporting_keeps_websocket_authentication_and_protocol_headers() {
         &format!("ws://localhost:{port}/api/agent/ws"),
         "local-network-test",
         false,
+        Some(&"a".repeat(32)),
     );
     server.join().unwrap();
     let (mut socket, _) = result.unwrap();

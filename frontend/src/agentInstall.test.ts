@@ -3,14 +3,11 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawnSync } from "node:child_process";
+import { shellFunctions } from "./test/installerFunctions";
 
 for (const platform of ["macos", "freebsd"] as const) {
   const script = readFileSync(new URL(`../../agent/install-${platform}.sh`, import.meta.url), "utf8");
-  const functions = ["fail", "parse_agent_args", "load_installed_agent_config"].map((name) => {
-    const match = script.match(new RegExp(`^${name}\\(\\) \\{[\\s\\S]*?^\\}`, "m"));
-    if (!match) throw new Error(`Missing ${platform} function: ${name}`);
-    return match[0];
-  }).join("\n");
+  const functions = shellFunctions(script, "fail", "parse_agent_args", "load_installed_agent_config");
 
   describe(`${platform} agent update`, () => {
     function parse(args: string[], config: "valid" | "missing" | "incomplete" = "valid", disabled = false) {

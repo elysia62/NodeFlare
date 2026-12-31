@@ -43,6 +43,8 @@ const MESSAGES: Record<string, string> = {
   "Webhook 响应超过 64 KiB": "Webhook response exceeds 64 KiB",
   "Webhook 返回了无效的服务响应": "Webhook returned an invalid service response",
   "Agent Token 无效": "Invalid Agent token",
+  "Agent 实例标识无效": "Invalid Agent instance ID",
+  "该节点已有在线或已绑定的 Agent，请为其他服务器单独创建节点": "This node already has an active or bound Agent. Create a separate node for each server.",
   "Cloudflare 人机验证失败，请重试": "Cloudflare verification failed; please try again",
   "ID 无效": "Invalid ID",
   "Telegram 配置格式无效": "Invalid Telegram configuration",
@@ -192,7 +194,7 @@ const TEMPLATES: Array<{
  * Unknown messages are returned unchanged, so a new server-side string shows
  * its original text instead of disappearing.
  */
-export function localizedError(message: string, locale: UiLocale | string | undefined): string {
+export function localizedError(message: string, locale: UiLocale | undefined): string {
   if (locale !== "en" || !message) return message;
   const exact = MESSAGES[message];
   if (exact) return exact;

@@ -3,6 +3,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { spawnSync } from "node:child_process";
+import { powershellFunctions, shellFunctions } from "./test/installerFunctions";
 
 const installers = {
   systemd: "../../agent/agent.sh",
@@ -27,11 +28,7 @@ const scenarios = [
 
 for (const [platform, path] of Object.entries(installers)) {
   const source = readFileSync(new URL(path, import.meta.url), "utf8");
-  const functions = ["agent_service_ready", "verify_agent_started"].map((name) => {
-    const match = source.match(new RegExp(`^${name}\\(\\) \\{[\\s\\S]*?^\\}`, "m"));
-    if (!match) throw new Error(`Missing ${platform} function: ${name}`);
-    return match[0];
-  }).join("\n");
+  const functions = shellFunctions(source, "agent_service_ready", "verify_agent_started");
 
   describe(`${platform} Agent local readiness`, () => {
     for (const [scenario, expectedStatus, expectedSleeps] of scenarios) {
@@ -143,11 +140,7 @@ test("FreeBSD checks the daemon child, keeping the supervisor PID for stop/resta
 describe("Windows Agent local readiness", () => {
   const source = readFileSync(new URL("../../agent/install.ps1", import.meta.url), "utf8");
   const powershell = Bun.which("pwsh");
-  const functions = ["Wait-Agent", "Write-InstallError"].map((name) => {
-    const match = source.match(new RegExp(`^function ${name}[^\\n]*\\{[\\s\\S]*?^\\}`, "m"));
-    if (!match) throw new Error(`Missing Windows function: ${name}`);
-    return match[0];
-  }).join("\n");
+  const functions = powershellFunctions(source, "Wait-Agent", "Write-InstallError");
 
   for (const [scenario, expectedStatus, expectedSleeps] of scenarios.filter(([scenario]) => scenario !== "deadline")) {
     test.skipIf(!powershell)(`${scenario}: validates the actual executable, not only the PowerShell task`, () => {

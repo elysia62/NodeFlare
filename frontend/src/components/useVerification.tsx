@@ -4,7 +4,7 @@ import { ui, type UiLocale } from "../locale";
 import { PasswordInput } from "./PasswordInput";
 import { useDialog } from "./useDialog";
 
-export function useVerification(active: boolean, locale: UiLocale | string | undefined) {
+export function useVerification(active: boolean, locale: UiLocale) {
   const [request, setRequest] = useState<{ title: string; totp: boolean } | null>(null);
   const [value, setValue] = useState("");
   const resolver = useRef<((value: string | null) => void) | null>(null);

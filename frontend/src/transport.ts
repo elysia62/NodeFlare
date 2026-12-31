@@ -1,4 +1,5 @@
 import type { BatchUpdate } from "./live";
+import { canRefresh, onPageActivity } from "./refresh";
 
 const RECONNECT_BASE_DELAY = 1_000;
 const RECONNECT_MAX_DELAY = 30_000;
@@ -64,7 +65,7 @@ export function connectLive(
   handlers: LiveTransportHandlers,
 ): () => void {
   let cancelled = false;
-  let suspended = document.hidden || navigator.onLine === false;
+  let suspended = !canRefresh();
   let socket: WebSocket | null = null;
   let reconnectTimer: number | null = null;
   let deadlineTimer: number | null = null;
@@ -189,8 +190,7 @@ export function connectLive(
 
   const updateSuspension = () => {
     if (cancelled) return;
-    const nextSuspended = document.hidden || navigator.onLine === false;
-    if (nextSuspended) {
+    if (!canRefresh()) {
       suspended = true;
       reconnectAttempt = 0;
       clearReconnect();
@@ -204,15 +204,11 @@ export function connectLive(
   };
 
   connect();
-  document.addEventListener("visibilitychange", updateSuspension);
-  window.addEventListener("online", updateSuspension);
-  window.addEventListener("offline", updateSuspension);
+  const unsubscribe = onPageActivity(updateSuspension);
 
   return () => {
     cancelled = true;
-    document.removeEventListener("visibilitychange", updateSuspension);
-    window.removeEventListener("online", updateSuspension);
-    window.removeEventListener("offline", updateSuspension);
+    unsubscribe();
     clearReconnect();
     closeCurrentSocket();
   };

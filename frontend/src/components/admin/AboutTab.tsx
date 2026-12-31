@@ -3,7 +3,7 @@ import { ui, type UiLocale } from "../../locale";
 import { SiteLogo } from "../SiteLogo";
 import { VERSION } from "./shared";
 
-export function AboutTab({ locale }: { locale: UiLocale | string | undefined }) {
+export function AboutTab({ locale }: { locale: UiLocale }) {
   return (
     <div className="admin-section about-page">
       <div className="about-brand"><SiteLogo alt="" width="52" height="52" /><div><strong>NodeFlare</strong><small>{ui(locale, "基于 Rust、Axum、SQLite / PostgreSQL 与 WebSocket 的服务器监控", "Server monitoring built with Rust, Axum, SQLite / PostgreSQL and WebSocket")}</small></div></div>

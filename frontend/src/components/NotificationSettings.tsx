@@ -13,13 +13,13 @@ import { trafficTimezones } from "./admin/shared";
 
 const emptySaved: SavedNotificationChannels = { telegram: null, webhooks: [] };
 
-function channelName(channel: NotificationChannel, locale: UiLocale | string | undefined): string {
+function channelName(channel: NotificationChannel, locale: UiLocale): string {
   if (channel === "telegram") return "Telegram";
   return channel === "custom" ? ui(locale, "自定义 Webhook", "Custom Webhook") : WEBHOOK_PRESETS[channel].name;
 }
 
 export function NotificationSettings({ locale, settings, servers, updateSettings, onSaved, onError, onNotice }: {
-  locale: UiLocale | string | undefined;
+  locale: UiLocale;
   settings: Settings;
   servers: AdminServer[];
   updateSettings: <K extends keyof Settings>(key: K, value: Settings[K]) => void;
@@ -163,9 +163,10 @@ export function NotificationSettings({ locale, settings, servers, updateSettings
             onChange={(v) => updateSettings("login_notifications", v)} />
           <Toggle label={ui(locale,"每日到期汇总（09:00）","Daily expiry digest (09:00)")} checked={settings.expiry_digest}
             onChange={(v) => updateSettings("expiry_digest", v)} />
-          <Toggle label={ui(locale,"自动续期提醒","Renewal notifications")} checked={settings.renewal_notifications}
+          <Toggle label={ui(locale,"自动续期成功提醒","Successful renewal notifications")} checked={settings.renewal_notifications}
             onChange={(v) => updateSettings("renewal_notifications", v)} />
         </div>
+        <p className="settings-hint">{ui(locale, "开启自动续费且计费周期大于 0 天的节点不发送到期提醒，也不列入每日汇总。自动续费只在面板中顺延到期时间。", "Expiry reminders and daily digests exclude servers with automatic renewal and a positive billing cycle. Renewal only extends the date in this panel.")}</p>
         <div className="form-grid three">
           <Select multiple label={ui(locale,"维护静默节点","Muted servers")} value={maintenance.server_ids} disabled={locked}
             placeholder={ui(locale,"未设置","None")} options={servers.map((s) => ({value: s.id, label: s.name}))}
@@ -216,7 +217,7 @@ export function NotificationSettings({ locale, settings, servers, updateSettings
 }
 
 function WebhookFields({ locale, value, saved, onChange, onTest, onClear }: {
-  locale: UiLocale | string | undefined;
+  locale: UiLocale;
   value: WebhookDraft;
   saved: WebhookSettingsView | undefined;
   onChange: (changes: Partial<WebhookDraft>) => void;

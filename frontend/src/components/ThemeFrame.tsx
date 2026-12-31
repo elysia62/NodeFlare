@@ -1,13 +1,13 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { attachThemeBridge, themeNavigationPath } from '../themeBridge';
-import { ui } from '../locale';
+import { ui, type UiLocale } from '../locale';
 
 function currentPath(preview: string): string {
   const path = preview ? new URLSearchParams(location.search).get('path') ?? '/' : location.pathname;
   return themeNavigationPath(path, location.origin) ?? '/';
 }
 
-export function ThemeFrame({ themeId, preview, locale }: { themeId: string; preview: string; locale: string }) {
+export function ThemeFrame({ themeId, preview, locale }: { themeId: string; preview: string; locale: UiLocale }) {
   const frame = useRef<HTMLIFrameElement>(null);
   const [path, setPath] = useState(() => currentPath(preview));
   const [source, setSource] = useState('');

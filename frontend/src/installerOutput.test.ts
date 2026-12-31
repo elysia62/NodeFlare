@@ -2,12 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-
-function shellFunction(script: string, name: string) {
-  const match = script.match(new RegExp(`^${name}\\(\\) \\{[\\s\\S]*?^\\}`, "m"));
-  if (!match) throw new Error(`Missing shell function: ${name}`);
-  return match[0];
-}
+import { powershellFunctions, shellFunctions } from "./test/installerFunctions";
 
 for (const [name, path, server] of [
   ["server", "../../install.sh", true],
@@ -19,7 +14,7 @@ for (const [name, path, server] of [
   function output(command: string, newConfig = true, update = false, hadAgent = false, init = "systemd") {
     return spawnSync("sh", ["-c", `
       set -eu
-      ${["log", "fail", "print_install_result"].map(fn => shellFunction(script, fn)).join("\n")}
+      ${shellFunctions(script, "log", "fail", "print_install_result")}
       new_config=${newConfig}
       update=${update}
       had_agent=${hadAgent}
@@ -80,11 +75,7 @@ for (const [name, path, server] of [
 ] as const) {
   const file = fileURLToPath(new URL(path, import.meta.url));
   const script = readFileSync(file, "utf8");
-  const functions = ["Write-Step", "Show-InstallResult"].map(name => {
-    const match = script.match(new RegExp(`^function ${name}(?:\\([^\\n]*\\))? \\{[\\s\\S]*?^\\}`, "m"));
-    if (!match) throw new Error(`Missing PowerShell function: ${name}`);
-    return match[0];
-  }).join("\n");
+  const functions = powershellFunctions(script, "Write-Step", "Show-InstallResult");
 
   describe(`${name} installer output`, () => {
     test("does not contain a repeated branding prefix", () => {

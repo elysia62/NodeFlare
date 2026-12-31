@@ -162,7 +162,7 @@ where
     E: sqlx::Executor<'e, Database = Any>,
 {
     let row = sqlx::query(db.sql(
-        "SELECT cycle_key, reset_day, reset_timezone, timestamp, raw_rx, raw_tx, used_rx, used_tx \
+        "SELECT cycle_key, reset_day, reset_timezone, timestamp, raw_rx, raw_tx, used_rx, used_tx, baseline_pending \
          FROM server_traffic_state WHERE server_id=?",
     ))
     .bind(server_id)
@@ -178,6 +178,7 @@ where
             raw_tx: row.try_get("raw_tx")?,
             used_rx: row.try_get("used_rx")?,
             used_tx: row.try_get("used_tx")?,
+            baseline_pending: row.try_get::<i64, _>("baseline_pending")? != 0,
             corrections_expired: false,
         })
     })
@@ -264,7 +265,7 @@ pub(crate) fn apply_traffic(
         state.used_rx = 0;
         state.used_tx = 0;
         state.corrections_expired = true;
-    } else if !awaiting_baseline {
+    } else if !awaiting_baseline && !state.baseline_pending {
         let rx_delta = if report.net_rx_total >= state.raw_rx {
             report.net_rx_total - state.raw_rx
         } else {
@@ -279,6 +280,7 @@ pub(crate) fn apply_traffic(
         state.used_tx = state.used_tx.saturating_add(tx_delta.max(0));
     }
     state.cycle_key = cycle_key;
+    state.baseline_pending = false;
     state.reset_day = identity.reset_day;
     state.reset_timezone = timezone_name.to_string();
     state.timestamp = report.timestamp;
@@ -305,11 +307,12 @@ pub(crate) async fn save_traffic_state(
 ) -> Result<()> {
     sqlx::query(db.sql(
         "INSERT INTO server_traffic_state(server_id, cycle_key, reset_day, reset_timezone, timestamp, raw_rx, \
-         raw_tx, used_rx, used_tx) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) \
+         raw_tx, used_rx, used_tx, baseline_pending) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
          ON CONFLICT(server_id) DO UPDATE SET cycle_key=excluded.cycle_key, \
          reset_day=excluded.reset_day, reset_timezone=excluded.reset_timezone, \
          timestamp=excluded.timestamp, raw_rx=excluded.raw_rx, \
-         raw_tx=excluded.raw_tx, used_rx=excluded.used_rx, used_tx=excluded.used_tx",
+         raw_tx=excluded.raw_tx, used_rx=excluded.used_rx, used_tx=excluded.used_tx, \
+         baseline_pending=excluded.baseline_pending",
     ))
     .bind(server_id)
     .bind(state.cycle_key)
@@ -320,6 +323,7 @@ pub(crate) async fn save_traffic_state(
     .bind(state.raw_tx)
     .bind(state.used_rx)
     .bind(state.used_tx)
+    .bind(i64::from(state.baseline_pending))
     .execute(&mut **transaction)
     .await?;
     Ok(())
@@ -662,6 +666,7 @@ mod traffic_tests {
     fn previous_cycle_replay_cannot_erase_an_offline_calibration() {
         let boundary = timestamp("2026-12-01T00:00:00Z");
         let identity = AgentIdentity {
+            agent_instance: String::new(),
             server_id: "node".into(),
             hidden: false,
             report_interval: 60,
@@ -701,6 +706,7 @@ mod traffic_tests {
         // 回归：手动校准只属于设置它的那个账期。跨周期后继续套用，
         // 新周期的已用流量会凭空多出上个月那部分（实测看板 134 GB 对实际 4.7 GB）。
         let identity = AgentIdentity {
+            agent_instance: String::new(),
             server_id: "node".into(),
             hidden: false,
             report_interval: 60,
@@ -756,6 +762,7 @@ mod traffic_tests {
     #[test]
     fn traffic_resets_once_at_local_midnight_and_remembers_timezone_changes() {
         let mut identity = AgentIdentity {
+            agent_instance: String::new(),
             server_id: "node".into(),
             hidden: false,
             report_interval: 60,

@@ -1,10 +1,10 @@
 import { describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
+import { shellFunctions } from "./test/installerFunctions";
 
 const script = readFileSync(new URL("../../scripts/smoke-test.sh", import.meta.url), "utf8");
-const assertion = script.match(/^assert_latency_history\(\) \{[\s\S]*?^\}/m)?.[0];
-if (!assertion) throw new Error("Missing latency history smoke assertion");
+const assertion = shellFunctions(script, "assert_latency_history");
 
 const taskId = "smoke-latency";
 const point = (timestamp: number, latency_ms: number, packet_loss: number, task_id = taskId) => ({

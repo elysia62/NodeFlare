@@ -50,7 +50,17 @@ function normalizeTaskName(name: string): string {
   return name.normalize("NFKC").toLowerCase().replace(/[\s_·、,，/|-]+/g, "");
 }
 
-export interface LatencyTaskRef {
+export function groupLatencyByTask(points: readonly LatencySample[]) {
+  const groups = new Map<string, LatencySample[]>();
+  for (const point of points) {
+    const samples = groups.get(point.task_id);
+    if (samples) samples.push(point);
+    else groups.set(point.task_id, [point]);
+  }
+  return groups;
+}
+
+interface LatencyTaskRef {
   id: string;
   name: string;
 }

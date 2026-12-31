@@ -1,13 +1,33 @@
 import { describe, expect, test } from "bun:test";
 import { installCommandFor, registrationCommand } from "./InstallDialog";
-import { emptyServer, toInput, trafficTimezones, type AgentInstallInfo } from "./shared";
+import { databaseNames, emptyServer, migrationTarget, sessionActivity, toInput, trafficTimezones, type AgentInstallInfo } from "./shared";
 import type { AdminServer } from "../../types";
 
 const install: AgentInstallInfo = {
+  name: "Test node",
   agent_token: "secret-token",
   agent_mirror: "",
   agent_remote_control: false,
 };
+
+test("migration labels point to the other database in both directions", () => {
+  expect(databaseNames[migrationTarget("sqlite")]).toBe("PostgreSQL");
+  expect(databaseNames[migrationTarget("postgresql")]).toBe("SQLite");
+});
+
+test("session activity uses the configured language and keeps each timestamp distinct", () => {
+  const session = {
+    id: "current", current: true, ip_address: "", user_agent: "",
+    created_at: 1_700_000_000, last_seen_at: 1_700_003_600, expires_at: 1_700_086_400,
+  };
+  for (const locale of ["zh-CN", "en"] as const) {
+    const text = sessionActivity(session, locale);
+    expect(text).toStartWith(locale === "en" ? "Last active " : "最近活动 ");
+    for (const timestamp of [session.last_seen_at, session.created_at, session.expires_at]) {
+      expect(text).toContain(new Date(timestamp * 1000).toLocaleString(locale));
+    }
+  }
+});
 
 describe("Batch enrollment", () => {
   const origin = "https://panel.example.com";
@@ -174,7 +194,7 @@ describe("node traffic timezone", () => {
     expect(emptyServer.reset_timezone).toBe("UTC");
     const server = { ...emptyServer, reset_timezone: "America/Los_Angeles" } as AdminServer;
     expect(toInput(server).reset_timezone).toBe("America/Los_Angeles");
-    for (const locale of ["zh-CN", "en-US"]) {
+    for (const locale of ["zh-CN", "en"] as const) {
       for (const zone of trafficTimezones(locale)) {
         expect(() => new Intl.DateTimeFormat("en-US", { timeZone: zone.value })).not.toThrow();
       }

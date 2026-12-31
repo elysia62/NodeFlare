@@ -23,7 +23,7 @@ import {
 import { api } from "../api";
 import { chartGapLimit, chartTimeLabel, insertTimelineGaps } from "../chart";
 import { demoHistory, demoLatencyHistory, demoLatencyTasks } from "../demo";
-import { latencyAverages, latencyDistribution, mergeLatencySamples } from "../latency";
+import { groupLatencyByTask, latencyAverages, latencyDistribution, mergeLatencySamples } from "../latency";
 import { liveLatencySamples } from "../live";
 import { appendRealtimePoint, loadChartPoints, mergeLoadHistory, type LoadChartPoint, type LoadHistoryPoint } from "../loadHistory";
 import { displayGpuDevices, formatBytes, formatCpuName, formatSpeed, formatUptime, number } from "../format";
@@ -258,12 +258,7 @@ export function NodeDetails({ server, liveLatencyResults, status, retentionDays,
     ui(locale, "最高", "Max"), ui(locale, "抖动", "Jitter"),
   ];
   const latencySeries = useMemo(() => {
-    const byTask = new Map<string, LatencySample[]>();
-    for (const sample of currentLatencyPoints) {
-      const list = byTask.get(sample.task_id);
-      if (list) list.push(sample);
-      else byTask.set(sample.task_id, [sample]);
-    }
+    const byTask = groupLatencyByTask(currentLatencyPoints);
     return latencyTasks.map((task, index) => {
       const samples = byTask.get(task.id) ?? [];
       const rawPoints: LatencyChartPoint[] = samples

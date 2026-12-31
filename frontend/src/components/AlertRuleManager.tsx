@@ -17,7 +17,11 @@ const emptyRule: AlertRuleInput = {
   server_ids: [],
 };
 
-const metricLabels = (locale: UiLocale | string | undefined) => ({
+function ruleInput({ id: _id, ...input }: AlertRule): AlertRuleInput {
+  return input;
+}
+
+const metricLabels = (locale: UiLocale) => ({
   cpu: ui(locale, "CPU 使用率", "CPU usage"),
   memory: ui(locale, "内存使用率", "Memory usage"),
   disk: ui(locale, "磁盘使用率", "Disk usage"),
@@ -26,7 +30,7 @@ const metricLabels = (locale: UiLocale | string | undefined) => ({
 });
 
 export function AlertRuleManager({ locale, servers, onError, onNotice }: {
-  locale: UiLocale | string | undefined;
+  locale: UiLocale;
   servers: AdminServer[];
   onError: (message: string) => void;
   onNotice: (message: string) => void;
@@ -46,16 +50,7 @@ export function AlertRuleManager({ locale, servers, onError, onNotice }: {
 
   function open(rule?: AlertRule) {
     setEditing(rule ?? "new");
-    setForm(rule ? {
-      name: rule.name,
-      metric: rule.metric,
-      threshold: rule.threshold,
-      duration_minutes: rule.duration_minutes,
-      aggregation: rule.aggregation,
-      all_servers: rule.all_servers,
-      enabled: rule.enabled,
-      server_ids: [...rule.server_ids],
-    } : { ...emptyRule, server_ids: [] });
+    setForm(rule ? ruleInput(rule) : emptyRule);
   }
 
   async function save(event: FormEvent) {
@@ -82,16 +77,7 @@ export function AlertRuleManager({ locale, servers, onError, onNotice }: {
 
   async function toggle(rule: AlertRule) {
     try {
-      await api.updateAlertRule(rule.id, {
-        name: rule.name,
-        metric: rule.metric,
-        threshold: rule.threshold,
-        duration_minutes: rule.duration_minutes,
-        aggregation: rule.aggregation,
-        all_servers: rule.all_servers,
-        enabled: !rule.enabled,
-        server_ids: rule.server_ids,
-      });
+      await api.updateAlertRule(rule.id, { ...ruleInput(rule), enabled: !rule.enabled });
       await load();
     } catch (reason) { onError(reason instanceof Error ? reason.message : ui(locale, "更新告警规则失败", "Failed to update the alert rule")); }
   }

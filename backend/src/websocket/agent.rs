@@ -111,6 +111,28 @@ pub async fn handle(
         Ok(None) => return ApiResponse::unauthorized("Agent Token 无效").into_response(),
         Err(error) => return ApiResponse::internal(error).into_response(),
     };
+    let instance = match headers.get(telemetry::AGENT_INSTANCE_HEADER) {
+        None => None,
+        Some(header) => match header
+            .to_str()
+            .ok()
+            .filter(|id| telemetry::valid_agent_instance(id))
+        {
+            Some(id) => Some(id.to_owned()),
+            None => return ApiResponse::bad_request("Agent 实例标识无效").into_response(),
+        },
+    };
+    if !identity.accepts_instance(instance.as_deref())
+        || state
+            .agents
+            .read()
+            .await
+            .get(&identity.server_id)
+            .is_some_and(|agent| !agent.close.is_cancelled())
+    {
+        return ApiResponse::conflict("该节点已有在线或已绑定的 Agent，请为其他服务器单独创建节点")
+            .into_response();
+    }
     let remote_ip = client_ip(&headers, peer, &state.config.trusted_proxies);
     let remote_control = agent_has_capability(&headers, telemetry::REMOTE_EXEC_CAPABILITY);
     let token = token.to_string();
@@ -126,6 +148,7 @@ pub async fn handle(
                 remote_ip,
                 token,
                 remote_control,
+                instance,
             )
         });
     response.headers_mut().insert(
@@ -145,6 +168,7 @@ async fn run(
     remote_ip: String,
     token: String,
     remote_control: bool,
+    instance: Option<String>,
 ) {
     let connection_id = uuid::Uuid::new_v4().to_string();
     let (mut websocket_tx, mut websocket_rx) = socket.split();
@@ -161,20 +185,20 @@ async fn run(
     let server_lock = state.server_lock(&identity.server_id).await;
     let (identity, ingest) = {
         let _server_guard = server_lock.lock().await;
-        let previous = state.agents.write().await.remove(&identity.server_id);
-        if let Some(previous) = previous {
-            previous.signal_close();
-            if let Err(error) = previous.ingest.lock().await.flush(&state.db).await {
-                let _ = websocket_tx.send(Message::Close(None)).await;
-                tracing::warn!(%error, server_id = %identity.server_id, "failed to persist replaced Agent tail");
-                return;
-            }
+        // Concurrent handshakes can both pass the HTTP check. Only the first
+        // upgraded connection may claim the node, including via install tokens.
+        if state.agents.read().await.contains_key(&identity.server_id) {
+            let _ = websocket_tx.send(Message::Close(None)).await;
+            return;
         }
         let current_identity = crate::db::queries::agent_identity(&state.db, &token)
             .await
             .ok()
             .flatten()
-            .filter(|current| current.server_id == identity.server_id);
+            .filter(|current| {
+                current.server_id == identity.server_id
+                    && current.accepts_instance(instance.as_deref())
+            });
         let Some(identity) = current_identity else {
             let _ = websocket_tx.send(Message::Close(None)).await;
             tracing::warn!("rejected stale Agent connection");
@@ -188,6 +212,20 @@ async fn run(
                 return;
             }
         };
+        if identity.agent_instance.is_empty()
+            && let Some(instance) = instance
+        {
+            match crate::db::queries::bind_agent_instance(&state.db, &identity.server_id, &instance)
+                .await
+            {
+                Ok(true) => {}
+                Ok(false) => return,
+                Err(error) => {
+                    tracing::warn!(%error, server_id = %identity.server_id, "failed to bind Agent instance");
+                    return;
+                }
+            }
+        }
         state.agents.write().await.insert(
             identity.server_id.clone(),
             AgentConnection {
@@ -308,7 +346,7 @@ async fn run(
                     {
                         broadcast_reports(&state, &identity, &result.samples);
                     }
-                    // Calibration and connection replacement drain this lock before
+                    // Calibration and credential rotation drain this lock before
                     // changing the snapshot. Publish the entire batch before releasing it.
                     drop(ingest_guard);
                     Ok::<_, anyhow::Error>(())
@@ -331,10 +369,9 @@ async fn run(
             _ => {}
         }
     }
-    close.cancel();
-    let _ = writer.await;
     {
         let _server_guard = server_lock.lock().await;
+        close.cancel();
         let is_current = state
             .agents
             .read()
@@ -352,6 +389,7 @@ async fn run(
             state.agents.write().await.remove(&identity.server_id);
         }
     }
+    let _ = writer.await;
     tracing::info!(server_id = %identity.server_id, "Agent disconnected");
 }
 
@@ -757,6 +795,7 @@ mod tests {
                 AgentIngest::new(
                     &db,
                     &AgentIdentity {
+                        agent_instance: String::new(),
                         server_id: "test-server".into(),
                         hidden: false,
                         report_interval: 60,

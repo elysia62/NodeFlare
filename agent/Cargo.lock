@@ -478,6 +478,7 @@ dependencies = [
  "httpdate",
  "libc",
  "nodeflare-telemetry",
+ "rand",
  "rustls",
  "serde",
  "serde_json",

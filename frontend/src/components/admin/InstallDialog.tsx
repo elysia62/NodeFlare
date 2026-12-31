@@ -1,6 +1,6 @@
 import { useMemo, useState } from "react";
 import { Copy } from "lucide-react";
-import { ui } from "../../locale";
+import { ui, type UiLocale } from "../../locale";
 import { useDialog } from "../useDialog";
 import {
   AGENT_SCRIPT_BASE,
@@ -37,7 +37,7 @@ export function registrationCommand(code: string, platform: AgentPlatform, origi
   return `node_token=$(${request}) && printf '%s' "$node_token" | grep -Eq '^[0-9a-f]{64}$' && ` + installCommand(options, platform, origin, '"$node_token"');
 }
 
-function installCommand(install: Omit<AgentInstallInfo, "agent_token">, platform: AgentPlatform, origin: string, token: string) {
+function installCommand(install: Pick<AgentInstallInfo, "agent_mirror" | "agent_remote_control">, platform: AgentPlatform, origin: string, token: string) {
   const mirror = install.agent_mirror.trim().replace(/\/+$/, "");
   const shellMirror = mirror ? ` -m ${shellLiteral(mirror)}` : "";
   const powershellMirror = mirror ? ` -Mirror ${powershellLiteral(mirror)}` : "";
@@ -67,7 +67,7 @@ export function InstallDialog({
   onNotice,
   onError,
 }: {
-  locale: string;
+  locale: UiLocale;
   install: AgentInstallInfo;
   onClose: () => void;
   onNotice: (message: string) => void;
@@ -93,6 +93,7 @@ export function InstallDialog({
     <div className="submodal-backdrop" role="presentation" onMouseDown={dialog.onBackdropMouseDown}>
       <section ref={dialog.dialogRef} className="install-modal glass-panel" role="dialog" aria-modal="true" aria-labelledby="install-dialog-title" tabIndex={-1}>
         <header><div><span className="eyebrow">{ui(locale, "Agent 部署", "Agent deployment")}</span><h3 id="install-dialog-title">{ui(locale, "下载 Agent", "Download Agent")}</h3></div><div className="segmented install-platform" role="group" aria-label={ui(locale, "Agent 平台", "Agent platform")}>{PLATFORMS.map((entry) => <button key={entry.id} type="button" className={platform === entry.id ? "active" : ""} aria-pressed={platform === entry.id} onClick={() => setPlatform(entry.id)}>{entry.label}</button>)}</div></header>
+        <p className="settings-hint">{ui(locale, `此命令仅供「${install.name}」使用。请为其他服务器单独创建节点。换机请先重置 Agent 凭证。`, `Use this command only for “${install.name}”. Create a separate node for each server. Reset Agent credentials before moving to a new host.`)}</p>
         <div className="install-list"><pre>{installCommand}</pre></div>
         <div className="form-actions"><button className="secondary-btn" type="button" onClick={onClose}>{ui(locale, "关闭", "Close")}</button><button className="primary-btn" type="button" onClick={() => void copy()}><Copy size={15} />{ui(locale, "复制", "Copy")}</button></div>
       </section>

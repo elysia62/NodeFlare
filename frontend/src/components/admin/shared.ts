@@ -1,7 +1,7 @@
 import { AlertTriangle, Database, Eye, Info, Palette, RadioTower, ServerCog, ShieldCheck, SlidersHorizontal, Terminal } from "lucide-react";
 import { type AdminTab } from "../../adminRoutes";
 import { ui, type UiLocale } from "../../locale";
-import { type AdminServer, type DatabaseStats, type RemoteTask, type ServerInput, type Settings } from "../../types";
+import { type AdminServer, type DatabaseStats, type LoginSession, type RemoteTask, type ServerInput, type Settings } from "../../types";
 import pkg from "../../../package.json";
 
 export const VERSION = import.meta.env.VITE_NODEFLARE_VERSION || pkg.version;
@@ -10,12 +10,13 @@ export const AGENT_SCRIPT_BASE = "https://raw.githubusercontent.com/elysia62/Nod
 export type AgentPlatform = "linux" | "windows" | "macos" | "freebsd";
 
 export interface AgentInstallInfo {
+  name: string;
   agent_token: string;
   agent_mirror: string;
   agent_remote_control: boolean;
 }
 
-export function adminPages(locale: UiLocale | string | undefined): Record<AdminTab, { title: string; description: string }> {
+export function adminPages(locale: UiLocale): Record<AdminTab, { title: string; description: string }> {
   return {
     servers: { title: ui(locale, "服务器", "Servers"), description: ui(locale, "管理监控节点和运行参数", "Manage monitored nodes and runtime parameters") },
     latency: { title: ui(locale, "延迟检测", "Latency checks"), description: ui(locale, "配置分配给各服务器的 TCP 与 ICMP 延迟任务", "Configure TCP and ICMP latency tasks assigned to each server") },
@@ -30,7 +31,7 @@ export function adminPages(locale: UiLocale | string | undefined): Record<AdminT
   };
 }
 
-export function adminNavigation(locale: UiLocale | string | undefined) {
+export function adminNavigation(locale: UiLocale) {
   return [
     { tab: "servers" as const, label: ui(locale, "服务器", "Servers"), icon: ServerCog },
     { tab: "latency" as const, label: ui(locale, "延迟检测", "Latency"), icon: RadioTower },
@@ -45,7 +46,7 @@ export function adminNavigation(locale: UiLocale | string | undefined) {
   ];
 }
 
-export function remoteTaskStatusLabels(locale: UiLocale | string | undefined): Record<RemoteTask["status"], string> {
+export function remoteTaskStatusLabels(locale: UiLocale): Record<RemoteTask["status"], string> {
   return {
     pending: ui(locale, "等待接收", "Queued"),
     sent: ui(locale, "执行中", "Running"),
@@ -53,7 +54,6 @@ export function remoteTaskStatusLabels(locale: UiLocale | string | undefined): R
     failed: ui(locale, "执行失败", "Failed"),
   };
 }
-
 
 export const emptyServer: ServerInput = {
   name: "",
@@ -81,7 +81,6 @@ export const emptyServer: ServerInput = {
 
 export function toInput(server: AdminServer): ServerInput {
   return {
-    ...emptyServer,
     name: server.name,
     region: server.region,
     group_name: server.group_name,
@@ -106,7 +105,7 @@ export function toInput(server: AdminServer): ServerInput {
   };
 }
 
-export function billingCycles(locale: UiLocale | string | undefined): Array<{ days: number; label: string }> {
+export function billingCycles(locale: UiLocale): Array<{ days: number; label: string }> {
   return [
     { days: 30, label: ui(locale, "月", "Monthly") },
     { days: 90, label: ui(locale, "季", "Quarterly") },
@@ -116,7 +115,7 @@ export function billingCycles(locale: UiLocale | string | undefined): Array<{ da
   ];
 }
 
-export function trafficTimezones(locale: UiLocale | string | undefined, current = "UTC") {
+export function trafficTimezones(locale: UiLocale, current = "UTC") {
   const options = [
     { value: "UTC", label: "UTC" },
     { value: "Asia/Shanghai", label: ui(locale, "北京时间（UTC+8）", "Beijing (UTC+8)") },
@@ -144,11 +143,15 @@ export function formatDate(value: number | null) {
   return value ? new Date(value * 1000).toISOString().slice(0, 10) : "";
 }
 
-export function formatSessionTime(value: number, locale?: UiLocale | string) {
-  return new Date(value * 1000).toLocaleString(locale || undefined);
+export function sessionActivity(session: LoginSession, locale: UiLocale) {
+  const format = (timestamp: number) => new Date(timestamp * 1000).toLocaleString(locale);
+  const lastSeen = format(session.last_seen_at);
+  const created = format(session.created_at);
+  const expires = format(session.expires_at);
+  return ui(locale, `最近活动 ${lastSeen} · 登录于 ${created} · 到期 ${expires}`, `Last active ${lastSeen} · Signed in ${created} · Expires ${expires}`);
 }
 
-export function describeLoginDevice(userAgent: string, locale: UiLocale | string | undefined) {
+export function describeLoginDevice(userAgent: string, locale: UiLocale) {
   const browser = userAgent.includes("Edg/") ? "Edge"
     : userAgent.includes("Firefox/") ? "Firefox"
       : userAgent.includes("Chrome/") ? "Chrome"
@@ -203,7 +206,13 @@ export async function copyText(value: string) {
   if (!copied) throw new Error("copy failed");
 }
 
-export async function waitForDatabaseSwitch(targetKind: DatabaseStats["kind"], locale: UiLocale | string | undefined) {
+export const databaseNames = { sqlite: "SQLite", postgresql: "PostgreSQL" } as const;
+
+export function migrationTarget(source: DatabaseStats["kind"]) {
+  return source === "postgresql" ? "sqlite" : "postgresql";
+}
+
+export async function waitForDatabaseSwitch(targetKind: DatabaseStats["kind"], locale: UiLocale) {
   const deadline = Date.now() + 120_000;
   while (Date.now() < deadline) {
     await new Promise((resolve) => window.setTimeout(resolve, 750));

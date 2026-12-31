@@ -1,17 +1,18 @@
 import { useEffect, useState } from "react";
 import { Copy, Lock, Plus } from "lucide-react";
-import { api } from "../../api";
-import { ui } from "../../locale";
+import { api, type RegistrationStatus } from "../../api";
+import { ui, type UiLocale } from "../../locale";
+import { pollWhileActive } from "../../refresh";
 import { useDialog } from "../useDialog";
 import { PLATFORMS, registrationCommand } from "./InstallDialog";
 import { copyText, type AgentPlatform } from "./shared";
 
-export function RegistrationDialog({ locale, onClose }: { locale: string; onClose: () => void }) {
+export function RegistrationDialog({ locale, onClose }: { locale: UiLocale; onClose: () => void }) {
   const dialog = useDialog<HTMLElement>(true, onClose);
   const [platform, setPlatform] = useState<AgentPlatform>("linux");
   const [group, setGroup] = useState("");
   const [limit, setLimit] = useState(10);
-  const [windowInfo, setWindowInfo] = useState<{ expires_at: number; remaining: number; code?: string }>();
+  const [windowInfo, setWindowInfo] = useState<RegistrationStatus & { code?: string }>();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [copied, setCopied] = useState(false);
@@ -19,16 +20,24 @@ export function RegistrationDialog({ locale, onClose }: { locale: string; onClos
   const command = windowInfo?.code ? registrationCommand(windowInfo.code, platform, location.origin) : "";
   useEffect(() => {
     if (busy) return;
-    let stopped = false;
-    const refresh = async () => {
-      try {
-        const status = await api.registration();
-        if (!stopped) setWindowInfo((prev) => ({ ...status, code: prev?.expires_at === status.expires_at ? prev?.code : undefined }));
-      } catch (e) { if (!stopped && e instanceof Error) setError(e.message); }
+    const controller = new AbortController();
+    const stop = pollWhileActive({
+      immediate: true,
+      interval: 5_000,
+      refresh: async () => {
+        try {
+          const status = await api.registration(controller.signal);
+          if (controller.signal.aborted) return;
+          setWindowInfo((prev) => prev?.expires_at === status.expires_at ? { ...status, code: prev.code } : status);
+        } catch (e) {
+          if (!controller.signal.aborted && e instanceof Error) setError(e.message);
+        }
+      },
+    });
+    return () => {
+      stop();
+      controller.abort();
     };
-    void refresh();
-    const timer = window.setInterval(refresh, 5000);
-    return () => { stopped = true; window.clearInterval(timer); };
   }, [busy]);
   async function toggle() {
     setBusy(true);
